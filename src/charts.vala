@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Apps.Weather {
 
@@ -8,7 +8,7 @@ namespace Singularity.Apps.Weather {
         cr.set_source_rgba (c.red, c.green, c.blue, alpha);
     }
 
-    internal static void draw_icon (Gtk.Snapshot snapshot, Widget widget, string name, double x, double y, int size) {
+    internal static void draw_icon (Sit.Snapshot snapshot, Widget widget, string name, double x, double y, int size) {
         var theme = IconTheme.get_for_display (widget.get_display ());
         var paintable = theme.lookup_icon (name, null, size, widget.get_scale_factor (), widget.get_direction (), 0);
         snapshot.save ();
@@ -45,7 +45,7 @@ namespace Singularity.Apps.Weather {
             }
         }
 
-        public override void snapshot (Gtk.Snapshot snapshot) {
+        public override void snapshot (Sit.Snapshot snapshot) {
             if (hours.size == 0) return;
             var fg = get_color ();
             int width = get_width ();

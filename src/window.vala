@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.Apps.Weather {
@@ -579,7 +579,7 @@ namespace Singularity.Apps.Weather {
 
     public class SearchDialog : AppDialog {
         private WeatherApp app;
-        private Gtk.SearchEntry entry;
+        private Sit.SearchEntry entry;
         private ListBox results;
         private Label status;
         private uint pending = 0;
@@ -597,7 +597,7 @@ namespace Singularity.Apps.Weather {
             box.margin_end = 18;
             box.margin_bottom = 16;
             box.margin_top = 4;
-            entry = new Gtk.SearchEntry ();
+            entry = new Sit.SearchEntry ();
             entry.placeholder_text = _("City, town, village or coordinates");
             entry.input_hints = InputHints.NO_SPELLCHECK | InputHints.NO_EMOJI;
             entry.search_changed.connect (queue_search);
