@@ -259,10 +259,10 @@ namespace Singularity.Apps.Weather {
             box.margin_end = 22;
             box.margin_bottom = 20;
             string[,] sections = {
-                { _("Places"), _("Places come from the GeoNames database, which lists cities, towns and villages all over the world. You can add any of them, and also any point on the map by typing its coordinates.") },
-                { _("Forecasts"), _("Forecasts come from Open-Meteo, which combines national weather models. They are calculated for the exact coordinates of each place, so they do not depend on having a weather station nearby.") },
-                { _("Updates"), _("Forecasts refresh every 30 minutes while Weather is open. The last forecast of each place is kept on this computer, so it is still shown when you are offline.") },
-                { _("Privacy"), _("Only the coordinates of your places are sent to Open-Meteo. Your current location is found by the system location service and is used only when you ask for it.") }
+                { _("Places"), _("Places come from GeoNames: cities, towns and villages worldwide. Coordinates add any other point.") },
+                { _("Forecasts"), _("Forecasts come from Open-Meteo, which combines national weather models for the exact coordinates of each place. No nearby station needed.") },
+                { _("Updates"), _("Forecasts refresh every 30 minutes while Weather is open. The last one stays available offline.") },
+                { _("Privacy"), _("Open-Meteo receives only the coordinates of your places. Your current location is read only on request.") }
             };
             for (int i = 0; i < sections.length[0]; i++) {
                 var title = new Label (sections[i, 0]);

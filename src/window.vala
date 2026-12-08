@@ -434,7 +434,7 @@ namespace Singularity.Apps.Weather {
                 today != null ? _("Today's peak %.0f").printf (today.uv_max) : null));
             tiles.append (simple_tile (_("Humidity"), "%d%%".printf (f.humidity), null, null));
             tiles.append (simple_tile (_("Feels Like"), Format.temperature (f.feels_like),
-                (f.feels_like - f.temperature).abs () < 1.5 ? _("Similar to the actual temperature") : (f.feels_like < f.temperature ? _("Wind makes it feel colder") : _("Humidity makes it feel warmer")), null));
+                (f.feels_like - f.temperature).abs () < 1.5 ? _("Close to the actual temperature") : (f.feels_like < f.temperature ? _("Wind makes it feel colder") : _("Humidity makes it feel warmer")), null));
             if (today != null) tiles.append (simple_tile (_("Precipitation"), "%.1f %s".printf (today.precipitation, u.precipitation_symbol ()), _("Expected today"), null));
             tiles.append (simple_tile (_("Pressure"), "%.0f hPa".printf (f.pressure), null, null));
             if (f.visibility >= 0) {
@@ -636,7 +636,7 @@ namespace Singularity.Apps.Weather {
             scroll.hscrollbar_policy = PolicyType.NEVER;
             scroll.child = results;
             box.append (scroll);
-            var help = new Label (_("Any place in the world can be added: the list comes from the GeoNames database, and the forecast is calculated for the exact coordinates, so no nearby weather station is needed. If a small place is missing, search for the nearest town or type its coordinates, for example 45.46, 9.19."));
+            var help = new Label (_("Places come from GeoNames, and forecasts are calculated for exact coordinates. If a place is missing, search for the nearest town or type its coordinates, for example 45.46, 9.19."));
             help.wrap = true;
             help.xalign = 0;
             help.add_css_class ("dim-label");
@@ -711,7 +711,7 @@ namespace Singularity.Apps.Weather {
                 chosen (place);
                 close_dialog ();
             } catch (Error e) {
-                show_status (_("Your location is not available: %s. Search for your town instead.").printf (e.message));
+                show_status (_("Location unavailable: %s. Search for your town.").printf (e.message));
             }
         }
     }

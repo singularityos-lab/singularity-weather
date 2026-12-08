@@ -39,9 +39,9 @@ namespace Singularity.Apps.Weather {
             var msg = new Soup.Message ("GET", url);
             if (msg == null) throw new IOError.INVALID_ARGUMENT ("Invalid address");
             var bytes = yield session.send_and_read_async (msg, Priority.DEFAULT, null);
-            if (msg.status_code == 429) throw new IOError.BUSY (_("The weather service is busy, try again in a minute"));
+            if (msg.status_code == 429) throw new IOError.BUSY (_("Weather service busy. Try again in a minute."));
             if (msg.status_code < 200 || msg.status_code >= 300) {
-                throw new IOError.FAILED (_("The weather service answered with error %u").printf (msg.status_code));
+                throw new IOError.FAILED (_("Weather service error %u").printf (msg.status_code));
             }
             unowned uint8[] data = bytes.get_data ();
             var sb = new StringBuilder.sized (data.length + 1);
@@ -176,7 +176,7 @@ namespace Singularity.Apps.Weather {
             var timeout = Timeout.add_seconds (20, () => {
                 if (!done) {
                     done = true;
-                    failure = new IOError.TIMED_OUT (_("Your location could not be found"));
+                    failure = new IOError.TIMED_OUT (_("Location unavailable"));
                     Idle.add ((owned) callback);
                 }
                 return Source.REMOVE;
