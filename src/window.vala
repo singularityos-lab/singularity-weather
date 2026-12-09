@@ -220,7 +220,7 @@ namespace Singularity.Apps.Weather {
                     show_selected ();
                 });
                 var right = new GestureClick ();
-                right.button = Gdk.BUTTON_SECONDARY;
+                right.button = Sit.BUTTON_SECONDARY;
                 right.pressed.connect ((n, x, y) => place_menu (row, cap, x, y));
                 row.add_controller (right);
                 rows[place.id] = row;
@@ -231,7 +231,7 @@ namespace Singularity.Apps.Weather {
 
         private void place_menu (Widget anchor, Place place, double x, double y) {
             var menu = new ContextMenu (anchor);
-            Gdk.Rectangle rect = { (int) x, (int) y, 1, 1 };
+            Sit.Rectangle rect = { (int) x, (int) y, 1, 1 };
             menu.set_pointing_to (rect);
             int index = places.index_of (place);
             if (index > 0) menu.add_item (_("Move Up"), "go-up-symbolic", () => move_place (place, -1));

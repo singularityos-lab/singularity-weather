@@ -17,13 +17,13 @@ namespace SingularityWeatherWidget {
         }
 
         public static string path () {
-            return Path.build_filename (Environment.get_user_cache_dir (), "singularity-weather", "snapshot.json");
+            return GLib.Path.build_filename (Environment.get_user_cache_dir (), "singularity-weather", "snapshot.json");
         }
 
         private Snapshot () {
             var file = File.new_for_path (path ());
             try {
-                DirUtils.create_with_parents (Path.get_dirname (path ()), 0700);
+                DirUtils.create_with_parents (GLib.Path.get_dirname (path ()), 0700);
                 monitor = file.monitor_file (FileMonitorFlags.NONE, null);
                 monitor.changed.connect ((f, other, event) => {
                     if (event == FileMonitorEvent.CHANGES_DONE_HINT || event == FileMonitorEvent.CREATED || event == FileMonitorEvent.DELETED) {
@@ -212,7 +212,7 @@ namespace SingularityWeatherWidget {
             var click = new GestureClick ();
             click.released.connect (() => open ());
             add_controller (click);
-            cursor = new Gdk.Cursor.from_name ("pointer", null);
+            cursor = new Sit.Cursor.from_name ("pointer", null);
 
             var snapshot = Snapshot.get_default ();
             handler = snapshot.changed.connect (rebuild);
@@ -409,7 +409,7 @@ namespace SingularityWeatherWidget {
         string locale_dir = "/usr/share/locale";
         try {
             string exe = FileUtils.read_link ("/proc/self/exe");
-            locale_dir = Path.build_filename (Path.get_dirname (Path.get_dirname (exe)), "share", "locale");
+            locale_dir = GLib.Path.build_filename (GLib.Path.get_dirname (GLib.Path.get_dirname (exe)), "share", "locale");
         } catch (Error e) {
         }
         Intl.bindtextdomain ("singularity-weather", locale_dir);

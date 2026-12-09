@@ -3,7 +3,7 @@ using Sit;
 namespace Singularity.Apps.Weather {
 
     internal static void set_rgb (Cairo.Context cr, string hex, double alpha = 1) {
-        var c = Gdk.RGBA ();
+        var c = Sit.RGBA ();
         c.parse (hex);
         cr.set_source_rgba (c.red, c.green, c.blue, alpha);
     }
@@ -183,9 +183,9 @@ namespace Singularity.Apps.Weather {
             double x2 = (day_hi - lo) / span * width;
             if (x2 - x1 < h) x2 = x1 + h;
             var grad = new Cairo.Pattern.linear (x1, 0, x2, 0);
-            var a = Gdk.RGBA ();
+            var a = Sit.RGBA ();
             a.parse (color_for (day_lo));
-            var b = Gdk.RGBA ();
+            var b = Sit.RGBA ();
             b.parse (color_for (day_hi));
             grad.add_color_stop_rgb (0, a.red, a.green, a.blue);
             grad.add_color_stop_rgb (1, b.red, b.green, b.blue);
