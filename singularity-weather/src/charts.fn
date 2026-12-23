@@ -1,0 +1,328 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.numeric as num
+import sit
+
+fn warmColor() String { "#f5a623" }
+
+fn columnWidth() i32 { 60 }
+
+fn stripHeight() i32 { 178 }
+
+fn setHex(canvas sit.Canvas, hex String, alpha f64) void {
+    const color = sit.ParseRgba(hex) else { return }
+    canvas.SetSourceRgba(color.Red, color.Green, color.Blue, alpha)
+}
+
+fn setInk(canvas sit.Canvas, ink sit.Rgba, alpha f64) void { canvas.SetSourceRgba(ink.Red, ink.Green, ink.Blue, alpha) }
+
+fn columnCenter(index i32) f64 { num.Real(index * columnWidth()) + num.Real(columnWidth()) / 2.0 }
+
+/// A row of hours with a temperature line, icons and the chance of rain.
+fn newHourlyStrip(hours col.Vec<hourForecast>) sit.CustomWidget {
+    const widget = sit.NewCustomWidget("widget")
+    widget.AddCssClass("weather-hourly")
+    const kept = col.CloneVec(hours)
+    const count = hours.Len()
+    widget.OnMeasure(fn(orientation sit.Orientation, size i32) sit.CustomMeasure capture(count) {
+        discard size
+        const length = match orientation {
+            Horizontal: (if count < 1 { 1 } else { count }) * columnWidth()
+            Vertical: stripHeight()
+        }
+        sit.CustomMeasure { Minimum = length Natural = length MinimumBaseline = -1 NaturalBaseline = -1 }
+    })
+    widget.OnDraw(fn(snapshot sit.Snapshot, width i32, height i32) void capture($kept, widget) {
+        discard height
+        if kept.Len() == 0 return
+        snapshot.AppendCairo(0.0, 0.0, num.Real(width), num.Real(stripHeight()), fn(canvas sit.Canvas) void capture(kept, widget, width) {
+            drawHours(canvas, widget, kept, width)
+        })
+        const display = sit.DisplayGetDefault() else { return }
+        const theme = sit.IconThemeGetForDisplay(display)
+        kept.Each(fn(index i32, hour hourForecast) void capture(snapshot, theme, widget) {
+            const icon = theme.LookupIcon(describeCondition(hour.code, hour.day).icon, [], 22, widget.GetScaleFactor(), widget.GetDirection(), 0)
+            snapshot.Save()
+            snapshot.Translate(columnCenter(index) - 11.0, 26.0)
+            snapshot.AppendPaintable(icon, 22.0, 22.0)
+            snapshot.Restore()
+        })
+    })
+    widget
+}
+
+fn drawHours(canvas sit.Canvas, widget sit.CustomWidget, hours col.Vec<hourForecast>, width i32) void {
+    const ink = widget.GetColor()
+    const column = num.Real(columnWidth())
+    const height = num.Real(stripHeight())
+    var low = col.At(hours, 0).temperature
+    var high = low
+    hours.Each(fn(index i32, hour hourForecast) void capture(&low, &high) {
+        discard index
+        low = reals.Smaller(low, hour.temperature)
+        high = reals.Larger(high, hour.temperature)
+    })
+    if high - low < 4.0 {
+        const middle = (high + low) / 2.0
+        low = middle - 2.0
+        high = middle + 2.0
+    }
+    const top = 82.0
+    const bottom = 118.0
+    var heights = col.NewVec<f64>()
+    hours.Each(fn(index i32, hour hourForecast) void capture(&heights, low, high, top, bottom) {
+        discard index
+        heights.Push(bottom - (hour.temperature - low) / (high - low) * (bottom - top))
+    })
+    canvas.SetLineWidth(2.0)
+    canvas.SetLineJoin(.Round)
+    canvas.SetLineCap(.Round)
+    setHex(canvas, warmColor(), 1.0)
+    canvas.MoveTo(columnCenter(0), col.RealAt(heights, 0))
+    var index = 1
+    while index < hours.Len() {
+        const x = columnCenter(index)
+        const previous = columnCenter(index - 1)
+        canvas.CurveTo(previous + column / 2.0, col.RealAt(heights, index - 1), x - column / 2.0, col.RealAt(heights, index), x, col.RealAt(heights, index))
+        index += 1
+    }
+    canvas.Stroke()
+    index = 0
+    while index < hours.Len() {
+        canvas.Arc(columnCenter(index), col.RealAt(heights, index), 3.2, 0.0, 2.0 * num.Pi())
+        setHex(canvas, warmColor(), 1.0)
+        canvas.Fill()
+        index += 1
+    }
+    hours.Each(fn(at i32, hour hourForecast) void capture(canvas, height) {
+        if hour.chance <= 0 return
+        const bar = 18.0 * num.Real(hour.chance) / 100.0
+        setHex(canvas, "#3b82f6", if hour.chance >= 30 { 0.85 } else { 0.4 })
+        const x = columnCenter(at) - 9.0
+        const y = height - 20.0 - bar
+        const radius = reals.Smaller(3.0, bar / 2.0)
+        canvas.NewSubPath()
+        canvas.Arc(x + radius, y + radius, radius, num.Pi(), 1.5 * num.Pi())
+        canvas.Arc(x + 18.0 - radius, y + radius, radius, 1.5 * num.Pi(), 2.0 * num.Pi())
+        canvas.LineTo(x + 18.0, height - 20.0)
+        canvas.LineTo(x, height - 20.0)
+        canvas.ClosePath()
+        canvas.Fill()
+    })
+    setInk(canvas, ink, 0.12)
+    canvas.SetLineWidth(1.0)
+    canvas.MoveTo(0.0, height - 19.5)
+    canvas.LineTo(num.Real(width), height - 19.5)
+    canvas.Stroke()
+
+    hours.Each(fn(at i32, hour hourForecast) void capture(canvas, widget, ink, heights, height) {
+        const center = columnCenter(at)
+        var layout = widget.CreatePangoLayout("")
+        layout.SetMarkup(if at == 0 { "<b>" + tr("Now") + "</b>" } else { "<small>" + formatted(hour.time, "%H") + "</small>" })
+        var size = layout.PixelSize()
+        canvas.MoveTo(center - num.Real(size.Width) / 2.0, 2.0)
+        setInk(canvas, ink, if at == 0 { 1.0 } else { 0.65 })
+        sit.ShowLayout(canvas, &layout)
+
+        layout.SetMarkup("<b>" + temperatureText(hour.temperature) + "</b>")
+        size = layout.PixelSize()
+        canvas.MoveTo(center - num.Real(size.Width) / 2.0 + 2.0, col.RealAt(heights, at) - num.Real(size.Height) - 5.0)
+        setInk(canvas, ink, 1.0)
+        sit.ShowLayout(canvas, &layout)
+
+        if hour.chance < 20 return
+        layout.SetMarkup("<small>" + number(hour.chance) + "%</small>")
+        size = layout.PixelSize()
+        canvas.MoveTo(center - num.Real(size.Width) / 2.0, height - num.Real(size.Height))
+        setInk(canvas, ink, 0.7)
+        sit.ShowLayout(canvas, &layout)
+    })
+}
+
+/// The range of a day within the range of all days, with an optional mark for now.
+struct dayRange {
+    low f64
+    high f64
+    dayLow f64
+    dayHigh f64
+    current Option<f64>
+    imperial bool
+}
+
+fn rangeColor(value f64, imperial bool) String {
+    const celsius = if imperial { (value - 32.0) * 5.0 / 9.0 } else { value }
+    if celsius < 0.0 return "#7dd3fc"
+    if celsius < 10.0 return "#38bdf8"
+    if celsius < 18.0 return "#34d399"
+    if celsius < 25.0 return "#facc15"
+    if celsius < 32.0 return "#fb923c"
+    "#ef4444"
+}
+
+fn roundedBar(canvas sit.Canvas, x f64, y f64, width f64, height f64) void {
+    const radius = height / 2.0
+    canvas.NewSubPath()
+    canvas.Arc(x + radius, y + radius, radius, num.Pi() / 2.0, 3.0 * num.Pi() / 2.0)
+    canvas.Arc(x + width - radius, y + radius, radius, 3.0 * num.Pi() / 2.0, num.Pi() / 2.0)
+    canvas.ClosePath()
+}
+
+fn newRangeBar(range dayRange) sit.DrawingArea {
+    const area = sit.NewDrawingArea()
+    area.SetSizeRequest(120, 12)
+    area.SetHexpand(true)
+    area.SetValign(.Center)
+    area.SetDrawFunc(fn(widget sit.DrawingArea, canvas sit.Canvas, width i32, height i32) void capture(range) {
+        drawRange(widget.GetColor(), canvas, num.Real(width), num.Real(height), range)
+    })
+    area
+}
+
+fn drawRange(ink sit.Rgba, canvas sit.Canvas, width f64, height f64, range dayRange) void {
+    const thick = 6.0
+    const y = (height - thick) / 2.0
+    const span = reals.Larger(1.0, range.high - range.low)
+    setInk(canvas, ink, 0.12)
+    roundedBar(canvas, 0.0, y, width, thick)
+    canvas.Fill()
+    const from = (range.dayLow - range.low) / span * width
+    var to = (range.dayHigh - range.low) / span * width
+    if to - from < thick { to = from + thick }
+    const gradient = sit.NewLinearGradient(from, 0.0, to, 0.0)
+    addStop(gradient, 0.0, rangeColor(range.dayLow, range.imperial))
+    addStop(gradient, 1.0, rangeColor(range.dayHigh, range.imperial))
+    canvas.SetSource(gradient)
+    roundedBar(canvas, from, y, to - from, thick)
+    canvas.Fill()
+    match range.current {
+        Some(now): {
+            const center = reals.Clamped((now - range.low) / span * width, thick / 2.0, width - thick / 2.0)
+            canvas.Arc(center, height / 2.0, 4.5, 0.0, 2.0 * num.Pi())
+            canvas.SetSourceRgba(1.0, 1.0, 1.0, 1.0)
+            canvas.FillPreserve()
+            canvas.SetSourceRgba(0.0, 0.0, 0.0, 0.35)
+            canvas.SetLineWidth(1.2)
+            canvas.Stroke()
+        }
+        None: {}
+    }
+}
+
+fn addStop(gradient sit.Pattern, at f64, hex String) void {
+    const color = sit.ParseRgba(hex) else { return }
+    gradient.AddColorStopRgb(at, color.Red, color.Green, color.Blue)
+}
+
+/// The path of the sun over the day.
+fn newSunArc(progress f64) sit.DrawingArea {
+    const area = sit.NewDrawingArea()
+    area.SetSizeRequest(-1, 78)
+    area.SetHexpand(true)
+    area.SetDrawFunc(fn(widget sit.DrawingArea, canvas sit.Canvas, width i32, height i32) void capture(progress) {
+        drawSun(widget.GetColor(), canvas, num.Real(width), num.Real(height), progress)
+    })
+    area
+}
+
+fn halfEllipse(canvas sit.Canvas, cx f64, cy f64, rx f64, ry f64, to f64) void {
+    canvas.NewPath()
+    var step = 0
+    while step <= 64 {
+        const angle = num.Pi() + (to - num.Pi()) * num.Real(step) / 64.0
+        const x = cx + rx * num.Cos(angle)
+        const y = cy + ry * num.Sin(angle)
+        if step == 0 {
+            canvas.MoveTo(x, y)
+        } else {
+            canvas.LineTo(x, y)
+        }
+        step += 1
+    }
+}
+
+fn drawSun(ink sit.Rgba, canvas sit.Canvas, width f64, height f64, progress f64) void {
+    const cx = width / 2.0
+    const rx = width / 2.0 - 8.0
+    const ry = height - 14.0
+    const base = height - 6.0
+    canvas.SetLineWidth(1.0)
+    setInk(canvas, ink, 0.25)
+    canvas.MoveTo(0.0, base + 0.5)
+    canvas.LineTo(width, base + 0.5)
+    canvas.Stroke()
+    halfEllipse(canvas, cx, base, rx, ry, 2.0 * num.Pi())
+    canvas.SetLineWidth(2.0)
+    canvas.SetDash([3.0, 4.0], 0.0)
+    setInk(canvas, ink, 0.3)
+    canvas.Stroke()
+    canvas.SetSolid()
+    if progress < 0.0 || progress > 1.0 {
+        const x = if progress > 1.0 { cx + rx } else { cx - rx }
+        canvas.Arc(x, base, 5.0, 0.0, 2.0 * num.Pi())
+        setInk(canvas, ink, 0.4)
+        canvas.Fill()
+        return
+    }
+    const angle = num.Pi() + progress * num.Pi()
+    halfEllipse(canvas, cx, base, rx, ry, angle)
+    setHex(canvas, warmColor(), 1.0)
+    canvas.SetLineWidth(3.0)
+    canvas.Stroke()
+    const x = cx + rx * num.Cos(angle)
+    const y = base + ry * num.Sin(angle)
+    const glow = sit.NewRadialGradient(x, y, 0.0, x, y, 16.0)
+    glow.AddColorStopRgba(0.0, 0.98, 0.75, 0.2, 0.55)
+    glow.AddColorStopRgba(1.0, 0.98, 0.75, 0.2, 0.0)
+    canvas.SetSource(glow)
+    canvas.Arc(x, y, 16.0, 0.0, 2.0 * num.Pi())
+    canvas.Fill()
+    setHex(canvas, "#fbbf24", 1.0)
+    canvas.Arc(x, y, 6.0, 0.0, 2.0 * num.Pi())
+    canvas.Fill()
+}
+
+/// An arrow that shows where the wind goes.
+fn newCompass(direction f64) sit.DrawingArea {
+    const area = sit.NewDrawingArea()
+    area.SetSizeRequest(64, 64)
+    area.SetHalign(.Center)
+    area.SetDrawFunc(fn(widget sit.DrawingArea, canvas sit.Canvas, width i32, height i32) void capture(direction) {
+        drawCompass(widget.GetColor(), canvas, num.Real(width), num.Real(height), direction)
+    })
+    area
+}
+
+fn drawCompass(ink sit.Rgba, canvas sit.Canvas, width f64, height f64, direction f64) void {
+    const cx = width / 2.0
+    const cy = height / 2.0
+    const radius = reals.Smaller(width, height) / 2.0 - 3.0
+    canvas.SetLineWidth(1.5)
+    setInk(canvas, ink, 0.25)
+    canvas.Arc(cx, cy, radius, 0.0, 2.0 * num.Pi())
+    canvas.Stroke()
+    var index = 0
+    while index < 4 {
+        const angle = num.Real(index) * num.Pi() / 2.0 - num.Pi() / 2.0
+        canvas.MoveTo(cx + (radius - 5.0) * num.Cos(angle), cy + (radius - 5.0) * num.Sin(angle))
+        canvas.LineTo(cx + radius * num.Cos(angle), cy + radius * num.Sin(angle))
+        index += 1
+    }
+    canvas.Stroke()
+    const to = (direction + 180.0) * num.Pi() / 180.0 - num.Pi() / 2.0
+    const tipX = cx + (radius - 6.0) * num.Cos(to)
+    const tipY = cy + (radius - 6.0) * num.Sin(to)
+    setHex(canvas, "#3b82f6", 1.0)
+    canvas.SetLineWidth(3.0)
+    canvas.SetLineCap(.Round)
+    canvas.MoveTo(cx - (radius - 10.0) * num.Cos(to), cy - (radius - 10.0) * num.Sin(to))
+    canvas.LineTo(tipX, tipY)
+    canvas.Stroke()
+    canvas.MoveTo(tipX, tipY)
+    canvas.LineTo(tipX - 9.0 * num.Cos(to - 0.5), tipY - 9.0 * num.Sin(to - 0.5))
+    canvas.LineTo(tipX - 9.0 * num.Cos(to + 0.5), tipY - 9.0 * num.Sin(to + 0.5))
+    canvas.ClosePath()
+    canvas.Fill()
+}

@@ -1,0 +1,747 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+struct placeRow {
+    id String
+    row sinty.SidebarRow
+}
+
+/// What the window shows: the places in order, their forecasts and the selected one.
+struct placeBoard {
+    places col.Vec<place>
+    forecasts col.Map<forecast>
+    rows col.Vec<placeRow>
+    selected String
+    problem String
+    dialog Option<searchDialog>
+}
+
+fn emptyBoard() placeBoard {
+    placeBoard {
+        places = col.NewVec<place>() forecasts = col.NewMap<forecast>() rows = col.NewVec<placeRow>()
+        selected = "" problem = "" dialog = .None
+    }
+}
+
+@threadlocal
+var board placeBoard = emptyBoard()
+
+fn allPlaces() col.Vec<place> { board.With(fn(held placeBoard) col.Vec<place> { col.CloneVec(held.places) }) }
+
+fn selectedId() String { board.With(fn(held placeBoard) String { text.Copy(held.selected) }) }
+
+fn lastProblem() String { board.With(fn(held placeBoard) String { text.Copy(held.problem) }) }
+
+fn keepProblem(problem String) void {
+    board.Edit(fn(&held placeBoard) void capture(problem) { held.problem = text.Copy(problem) })
+}
+
+fn choosePlace(id String) void { board.Edit(fn(&held placeBoard) void capture(id) { held.selected = text.Copy(id) }) }
+
+fn replacePlaces(list col.Vec<place>) void {
+    board.Edit(fn(&held placeBoard) void capture(list) { held.places = col.CloneVec(list) })
+}
+
+fn findPlace(id String) Option<place> {
+    const list = allPlaces()
+    const at = placeIndex(list, id)
+    if at < 0 return .None
+    .Some(col.At(list, at))
+}
+
+fn selectedPlace() Option<place> { findPlace(selectedId()) }
+
+fn forecastOf(id String) Option<forecast> {
+    board.With(fn(held placeBoard) Option<forecast> capture(id) { col.Get<forecast>(held.forecasts, id) })
+}
+
+fn keepForecast(id String, $found forecast) void {
+    var pending Option<forecast> = .Some($found)
+    board.Edit(fn(&held placeBoard) void capture(id, &pending) {
+        match replace pending with .None {
+            Some(weather): held.forecasts.Set(id, $weather)
+            None: {}
+        }
+    })
+}
+
+fn dropForecast(id String) void { board.Edit(fn(&held placeBoard) void capture(id) { discard held.forecasts.Remove(id) }) }
+
+fn currentDialog() Option<searchDialog> { board.With(fn(held placeBoard) Option<searchDialog> { held.dialog }) }
+
+struct weatherWindow {
+    window sinty.AppWindow
+    sidebar sinty.AppSidebar
+    stack sit.Stack
+    page sit.Box
+}
+
+fn newWeatherWindow(host sinty.AppHost) weatherWindow {
+    board.Edit(fn(&held placeBoard) void { held = emptyBoard() })
+    const window = host.NewWindow(tr("Weather"), 1040, 780)
+    const sidebar = sinty.NewAppSidebar(240)
+    window.SetSidebar(sidebar.Root)
+    window.SetSidebarVisible(true)
+
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    const page = sit.NewBox(.Vertical, 16)
+    page.SetMarginBottom(24)
+    page.SetMarginStart(24)
+    page.SetMarginEnd(24)
+    const made = weatherWindow { window = window sidebar = sidebar stack = stack page = page }
+
+    const welcome = sinty.NewWelcomePage(weatherId(), tr("Weather"), tr("Forecasts, sunrise and sunset for the places you care about."))
+    welcome.AddAction("system-search", tr("Add a Place"), tr("Search for any city, town or village"),
+        fn() void capture(made) { discard made.openSearch() })
+    welcome.AddAction("find-location", tr("Use My Location"), tr("The weather where you are now"),
+        fn() void capture(made) { made.openSearch().useLocation() })
+    discard stack.AddNamed(welcome.Root, "empty")
+
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetChild(page)
+    sinty.ApplyViewEdge(scroll)
+    discard stack.AddNamed(scroll, "page")
+    window.SetContent(stack)
+
+    discard window.AddBubbleIcon("list-add-symbolic", tr("Add Place"), fn() void capture(made) { discard made.openSearch() })
+    discard window.AddBubbleIcon("view-refresh-symbolic", tr("Refresh"), fn() void capture(made) { made.refreshAll(true) })
+    discard window.AddBubbleIcon("singularity-share-symbolic", tr("Share"), fn() void capture(made) { made.share() })
+
+    window.AddCommand("use-location", fn() void capture(made) { made.openSearch().useLocation() })
+    window.AddCommand("refresh", fn() void capture(made) { made.refreshAll(true) })
+    window.AddCommand("remove-place", fn() void capture(made) { made.removePlace(selectedId()) })
+    window.AddCommand("move-up", fn() void capture(made) { made.movePlace(selectedId(), -1) })
+    window.AddCommand("move-down", fn() void capture(made) { made.movePlace(selectedId(), 1) })
+    window.AddCommand("previous-place", fn() void capture(made) { made.selectOffset(-1) })
+    window.AddCommand("next-place", fn() void capture(made) { made.selectOffset(1) })
+    window.AddCommand("close", fn() void capture(window) { window.Window.Close() })
+
+    made.loadPlaces()
+    const watch = weatherSettings().OnChanged("units", fn(key String) void capture(made) {
+        discard key
+        board.Edit(fn(&held placeBoard) void { held.forecasts.Clear() })
+        made.refreshAll(true)
+    })
+    const source = sit.AddTimeoutSeconds(sit.PriorityDefault(), 1800, fn() bool capture(made) {
+        made.refreshAll(false)
+        true
+    })
+    discard window.Window.OnDestroy(fn() void capture(watch, source) {
+        weatherSettings().Disconnect(watch)
+        discard sit.RemoveSource(source)
+    })
+    made.refreshAll(false)
+    made
+}
+
+fn clearBox(box sit.Box) void {
+    while true {
+        const child = box.GetFirstChild() else { break }
+        box.Remove(child)
+    }
+}
+
+methods weatherWindow {
+    fn handle(self) weatherWindow {
+        weatherWindow { window = self.window sidebar = self.sidebar stack = self.stack page = self.page }
+    }
+
+    fn alive(self) bool {
+        const present = currentWindow() else { return self.window.Window.IsAlive() }
+        sameWidget(present.window.Window.Id(), self.window.Window.Id()) && self.window.Window.IsAlive()
+    }
+
+    fn share(self) void {
+        const where = selectedPlace() else { return }
+        const found = forecastOf(where.id) else { return }
+        const unit = currentUnits().temperatureSymbol()
+        const degrees = number(rounded(found.temperature)) + unit
+        const shown = i18n.Fill3(texts.Replace(tr("%s: %s, %d%s"), "%d%s", "%s"), where.name, found.shownNow().label, degrees)
+        discard services.ShareText(self.window.Window, shown, tr("Weather"))
+    }
+
+    fn loadPlaces(self) void {
+        const settings = weatherSettings()
+        const list = savedPlaces(settings)
+        replacePlaces(list)
+        choosePlace(settings.GetString("selected"))
+        if selectedPlace().IsNone() && list.Len() > 0 { choosePlace(col.At(list, 0).id) }
+        const scale = currentUnits()
+        list.Each(fn(index i32, where place) void capture(scale) {
+            discard index
+            match cachedForecast(where, scale) {
+                Some(found): keepForecast(where.id, $found)
+                None: {}
+            }
+        })
+        self.rebuildSidebar()
+        self.showSelected()
+    }
+
+    fn savePlaces(self) void { storePlaces(weatherSettings(), allPlaces(), selectedId()) }
+
+    fn addPlace(self, where place) void {
+        if findPlace(where.id).IsNone() {
+            board.Edit(fn(&held placeBoard) void capture(where) { held.places.Push(where.Clone()) })
+        }
+        choosePlace(where.id)
+        self.savePlaces()
+        self.rebuildSidebar()
+        self.showSelected()
+        self.refreshPlace(where.id, true, fn() void {})
+    }
+
+    fn restorePlace(self, data sinty.Variant) void {
+        match data.Lookup("place") {
+            Some(saved): {
+                if saved.Is("(sssdd)") {
+                    const moved = newPlace(saved.At(0).Text(), saved.At(1).Text(), saved.At(2).Text(), saved.At(3).Double(), saved.At(4).Double())
+                    if findPlace(moved.id).IsNone() {
+                        board.Edit(fn(&held placeBoard) void capture(moved) { held.places.Push(moved.Clone()) })
+                        choosePlace(moved.id)
+                        self.savePlaces()
+                        self.rebuildSidebar()
+                    }
+                    self.selectPlace(moved.id)
+                }
+            }
+            None: {}
+        }
+        self.refreshAll(false)
+    }
+
+    fn removePlace(self, id String) void {
+        var list = allPlaces()
+        const at = placeIndex(list, id)
+        if at < 0 return
+        discard list.RemoveAt(at)
+        replacePlaces(list)
+        dropForecast(id)
+        if selectedId() == id { choosePlace(firstPlaceId(list)) }
+        self.savePlaces()
+        self.rebuildSidebar()
+        self.showSelected()
+    }
+
+    fn movePlace(self, id String, delta i32) void {
+        var list = allPlaces()
+        const index = placeIndex(list, id)
+        if index < 0 return
+        var target = index + delta
+        if target < 0 { target = 0 }
+        if target > list.Len() - 1 { target = list.Len() - 1 }
+        if index == target return
+        const moved = col.At(list, index)
+        discard list.RemoveAt(index)
+        list.Insert(target, $moved)
+        replacePlaces(list)
+        self.savePlaces()
+        self.rebuildSidebar()
+    }
+
+    fn choose(self, id String) void {
+        choosePlace(id)
+        discard weatherSettings().SetString("selected", id)
+        self.syncActive()
+        self.showSelected()
+    }
+
+    fn selectPlace(self, id String) void { if findPlace(id).IsSome() { self.choose(id) } }
+
+    fn selectOffset(self, delta i32) void {
+        const list = allPlaces()
+        const index = placeIndex(list, selectedId()) + delta
+        if index < 0 || index >= list.Len() return
+        self.choose(col.At(list, index).id)
+    }
+
+    fn rebuildSidebar(self) void {
+        const box = self.sidebar.Content
+        clearBox(box)
+        board.Edit(fn(&held placeBoard) void { held.rows.Clear() })
+        const list = allPlaces()
+        self.window.SetSidebarVisible(list.Len() > 0)
+        if list.Len() > 0 { box.Append(sinty.NewSidebarSectionLabel(tr("Places"))) }
+        const panel = self.handle()
+        list.Each(fn(index i32, where place) void capture(panel, box) {
+            discard index
+            const row = panel.newPlaceRow(where)
+            box.Append(row.Button)
+            const id = text.Copy(where.id)
+            board.Edit(fn(&held placeBoard) void capture($id, row) { held.rows.Push(placeRow { id = text.Copy(id) row = row }) })
+        })
+        self.syncActive()
+    }
+
+    fn newPlaceRow(self, where place) sinty.SidebarRow {
+        var icon = "weather-few-clouds"
+        var shown = text.Copy(where.name)
+        match forecastOf(where.id) {
+            Some(found): {
+                const now = found.shownNow()
+                icon = text.Copy(now.icon)
+                shown = where.name + "  " + temperatureText(found.temperature)
+            }
+            None: {}
+        }
+        const row = sinty.NewSidebarRow(icon + "-symbolic", shown)
+        const region = where.subtitle()
+        row.Button.SetTooltipText(if region != "" { where.name + "\n" + region } else { text.Copy(where.name) })
+        const panel = self.handle()
+        const id = text.Copy(where.id)
+        const menuId = text.Copy(where.id)
+        discard row.Button.OnClicked(fn() void capture(panel, $id) { panel.choose(id) })
+        const right = sit.NewGestureClick()
+        right.SetButton(3)
+        const anchor = row.Button
+        discard right.OnPressed(fn(count i32, x f64, y f64) void capture(panel, anchor, $menuId) {
+            discard count
+            panel.placeMenu(anchor, menuId, x, y)
+        })
+        row.Button.AddController(right)
+        row
+    }
+
+    fn placeMenu(self, anchor sit.Widget, id String, x f64, y f64) void {
+        const menu = sinty.NewContextMenu(anchor)
+        menu.PointAt(whole(x), whole(y))
+        const list = allPlaces()
+        const index = placeIndex(list, id)
+        const panel = self.handle()
+        const up = text.Copy(id)
+        const down = text.Copy(id)
+        const gone = text.Copy(id)
+        if index > 0 { menu.AddItem(tr("Move Up"), "go-up-symbolic", fn() void capture(panel, $up) { panel.movePlace(up, -1) }) }
+        if index < list.Len() - 1 {
+            menu.AddItem(tr("Move Down"), "go-down-symbolic", fn() void capture(panel, $down) { panel.movePlace(down, 1) })
+        }
+        menu.AddStyledItem(tr("Remove"), "user-trash-symbolic", "destructive-action", fn() void capture(panel, $gone) { panel.removePlace(gone) })
+        menu.Popup()
+    }
+
+    fn syncActive(self) void {
+        const selected = selectedId()
+        board.With(fn(held placeBoard) void capture(selected) {
+            held.rows.Each(fn(index i32, entry placeRow) void capture(selected) {
+                discard index
+                entry.row.SetActive(text.Equal(entry.id, selected))
+            })
+        })
+        const list = allPlaces()
+        const index = placeIndex(list, selected)
+        const last = list.Len() - 1
+        self.window.EnableCommand("refresh", list.Len() > 0)
+        self.window.EnableCommand("remove-place", index >= 0)
+        self.window.EnableCommand("move-up", index > 0)
+        self.window.EnableCommand("move-down", index >= 0 && index < last)
+        self.window.EnableCommand("previous-place", index > 0)
+        self.window.EnableCommand("next-place", index >= 0 && index < last)
+    }
+
+    /// Reads the forecasts of all places, one after the other.
+    fn refreshAll(self, force bool) void {
+        var ids = texts.NewList()
+        allPlaces().Each(fn(index i32, where place) void capture(&ids) {
+            discard index
+            ids.Append(text.Copy(where.id))
+        })
+        refreshNext(self.handle(), ids, 0, force)
+    }
+
+    fn refreshPlace(self, id String, force bool, $done fn() void) void {
+        const where = findPlace(id) else {
+            done()
+            return
+        }
+        var had = false
+        var fetched i64 = 0
+        match forecastOf(id) {
+            Some(found): {
+                had = true
+                fetched = found.fetchedAt
+            }
+            None: {}
+        }
+        if had && !force && gio.GetRealTime() / 1000000 - fetched < 900 {
+            done()
+            return
+        }
+        const panel = self.handle()
+        const key = text.Copy(id)
+        fetchForecast(where, currentUnits(), fn($result Result<forecast, String>) void capture(panel, $key, had, $done) {
+            if !panel.alive() {
+                discard result
+                return
+            }
+            match result {
+                Ok(found): {
+                    if findPlace(key).IsSome() { keepForecast(key, $found) }
+                    keepProblem("")
+                }
+                Err(problem): {
+                    keepProblem(problem)
+                    if !had { dropForecast(key) }
+                }
+            }
+            panel.rebuildSidebar()
+            if text.Equal(key, selectedId()) { panel.showSelected() }
+            keepSnapshot()
+            done()
+        })
+    }
+
+    fn showSelected(self) void {
+        const where = selectedPlace() else {
+            self.stack.SetVisibleChildName("empty")
+            return
+        }
+        self.stack.SetVisibleChildName("page")
+        clearBox(self.page)
+        match forecastOf(where.id) {
+            Some(found): self.buildPage(where, found)
+            None: self.showWaiting(where)
+        }
+    }
+
+    fn showWaiting(self, where place) void {
+        const problem = lastProblem()
+        const failing = problem != ""
+        const status = sinty.NewStatusPage(
+            if failing { "network-error" } else { weatherId() },
+            if failing { tr("Weather Unavailable") } else { tr("Loading Forecast") },
+            if failing { problem } else { text.Copy(where.name) }
+        )
+        status.Root.SetVexpand(true)
+        if failing {
+            const retry = sit.NewButtonWithLabel(tr("Try Again"))
+            retry.AddCssClass("pill")
+            retry.AddCssClass("suggested-action")
+            retry.SetHalign(.Center)
+            const panel = self.handle()
+            discard retry.OnClicked(fn() void capture(panel) { panel.refreshAll(true) })
+            status.SetChild(.Some(retry.AsWidget()))
+        }
+        self.page.Append(status.Root)
+    }
+
+    fn buildPage(self, where place, found forecast) void {
+        self.page.Append(heroCard(where, found))
+        self.page.Append(hourlyCard(found))
+        self.page.Append(dailyCard(found))
+        self.page.Append(tileGrid(found))
+
+        const updated = gio.NewDateTimeFromUnixLocal(found.fetchedAt) else { found.now.Clone() }
+        const footer = if lastProblem() != "" {
+            i18n.Fill1(tr("Offline, showing the forecast from %s"), formatted(updated, "%-d %b %H:%M"))
+        } else {
+            i18n.Fill1(tr("Updated at %s"), hourText(updated))
+        }
+        const status = sit.NewLabel(footer + " · " + tr("Data from Open-Meteo.com, CC BY 4.0"))
+        status.AddCssClass("dim-label")
+        status.AddCssClass("caption")
+        status.SetWrap(true)
+        status.SetMarginTop(4)
+        self.page.Append(status)
+        const about = sit.NewButtonWithLabel(tr("Where does this data come from?"))
+        about.AddCssClass("flat")
+        about.SetHalign(.Center)
+        discard about.OnClicked(fn() void { showAboutData() })
+        self.page.Append(about)
+    }
+
+    fn openSearch(self) searchDialog {
+        const dialog = newSearchDialog(self.handle())
+        const native = dialog.dialog.Window
+        native.SetTransientFor(self.window.Window)
+        discard native.OnCloseRequest(fn() bool {
+            board.Edit(fn(&held placeBoard) void { held.dialog = .None })
+            false
+        })
+        board.Edit(fn(&held placeBoard) void capture(dialog) { held.dialog = .Some(dialog) })
+        dialog.dialog.OpenDialog()
+        dialog
+    }
+}
+
+fn refreshNext(panel weatherWindow, ids texts.List, at i32, force bool) void {
+    if at >= ids.Len() return
+    const rest = ids.Copy()
+    const next = at + 1
+    panel.refreshPlace(ids.At(at), force, fn() void capture(panel, $rest, next, force) { refreshNext(panel, rest, next, force) })
+}
+
+fn styledLabel(value String, cssClass String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.AddCssClass(cssClass)
+    label
+}
+
+fn startLabel(value String, cssClass String) sit.Label {
+    const label = styledLabel(value, cssClass)
+    label.SetXalign(0.0)
+    label
+}
+
+fn captionLabel(value String) sit.Label {
+    const label = styledLabel(value, "dim-label")
+    label.AddCssClass("caption")
+    label
+}
+
+fn card(title String) sit.Box {
+    const box = sit.NewBox(.Vertical, 10)
+    box.AddCssClass("weather-card")
+    box.Append(startLabel(title, "heading"))
+    box
+}
+
+fn heroCard(where place, found forecast) sit.Box {
+    const shown = found.shownNow()
+    const hero = sit.NewBox(.Vertical, 2)
+    hero.AddCssClass("weather-hero")
+    hero.AddCssClass("sky-" + shown.sky)
+    hero.Append(styledLabel(where.name, "weather-hero-place"))
+    const region = where.subtitle()
+    hero.Append(styledLabel(if region != "" { region } else { where.coordinates() }, "weather-hero-sub"))
+    const row = sit.NewBox(.Horizontal, 14)
+    row.SetHalign(.Center)
+    row.SetMarginTop(6)
+    const icon = sit.NewImageFromIconName(shown.icon)
+    icon.SetPixelSize(64)
+    icon.AddCssClass("weather-hero-icon")
+    row.Append(icon)
+    row.Append(styledLabel(temperatureText(found.temperature), "weather-hero-temp"))
+    hero.Append(row)
+    hero.Append(styledLabel(shown.label, "weather-hero-condition"))
+    match found.today() {
+        Some(today): {
+            hero.Append(styledLabel(i18n.Fill3(tr("H %s  L %s  Feels like %s"), temperatureText(today.high), temperatureText(today.low),
+                temperatureText(found.feelsLike)), "weather-hero-sub"))
+        }
+        None: {}
+    }
+    hero
+}
+
+fn hourlyCard(found forecast) sit.Box {
+    const box = card(tr("Next 24 Hours"))
+    var hours = col.NewVec<hourForecast>()
+    const temperature = found.temperature
+    const code = found.code
+    const day = found.day
+    found.hours.Each(fn(index i32, hour hourForecast) void capture(&hours, temperature, code, day) {
+        if index >= 25 return
+        var shown = hour.Clone()
+        if index == 0 {
+            shown.temperature = temperature
+            shown.code = code
+            shown.day = day
+        }
+        hours.Push($shown)
+    })
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Automatic, .Never)
+    scroll.SetChild(newHourlyStrip(hours))
+    box.Append(scroll)
+    const legend = captionLabel(tr("Bars show the chance of rain"))
+    legend.SetXalign(0.0)
+    box.Append(legend)
+    box
+}
+
+fn sizedLabel(value String, chars i32, align f32) sit.Label {
+    const label = sit.NewLabel(value)
+    label.SetWidthChars(chars)
+    label.SetXalign(align)
+    label
+}
+
+fn dailyCard(found forecast) sit.Box {
+    const box = card(i18n.Fill1(tr("Next %d Days"), number(found.days.Len())))
+    const grid = sit.NewGrid()
+    grid.SetColumnSpacing(14)
+    grid.SetRowSpacing(10)
+    var low = 1.0e300
+    var high = -1.0e300
+    found.days.Each(fn(index i32, day dayForecast) void capture(&low, &high) {
+        discard index
+        low = reals.Smaller(low, day.low)
+        high = reals.Larger(high, day.high)
+    })
+    const now = found.now.Clone()
+    const temperature = found.temperature
+    const imperial = currentUnits().isImperial()
+    found.days.Each(fn(at i32, day dayForecast) void capture(grid, $now, low, high, temperature, imperial) {
+        const shown = describeCondition(day.code, true)
+        const name = sizedLabel(weekdayText(day.date, now), 10, 0.0)
+        if at == 0 { name.AddCssClass("heading") }
+        grid.Attach(name, 0, at, 1, 1)
+        const icon = sit.NewImageFromIconName(shown.icon)
+        icon.SetPixelSize(20)
+        icon.SetTooltipText(shown.label)
+        grid.Attach(icon, 1, at, 1, 1)
+        const rain = captionLabel(if day.chance >= 20 { number(day.chance) + "%" } else { "" })
+        rain.SetWidthChars(4)
+        rain.SetXalign(1.0)
+        rain.SetTooltipText(tr("Chance of rain"))
+        grid.Attach(rain, 2, at, 1, 1)
+        const coldest = sizedLabel(temperatureText(day.low), 4, 1.0)
+        coldest.AddCssClass("dim-label")
+        grid.Attach(coldest, 3, at, 1, 1)
+        const current Option<f64> = if at == 0 { .Some(temperature) } else { .None }
+        grid.Attach(newRangeBar(dayRange {
+            low = low high = high dayLow = day.low dayHigh = day.high current = current imperial = imperial
+        }), 4, at, 1, 1)
+        grid.Attach(sizedLabel(temperatureText(day.high), 4, 0.0), 5, at, 1, 1)
+    })
+    box.Append(grid)
+    box
+}
+
+struct tiles {
+    grid sit.Grid
+    count i32
+
+    fn add(&self, tile sit.Widget) void {
+        tile.SetValign(.Fill)
+        self.grid.Attach(tile, self.count % 2, self.count / 2, 1, 1)
+        self.count += 1
+    }
+}
+
+fn feelingText(found forecast) String {
+    if reals.Abs(found.feelsLike - found.temperature) < 1.5 return tr("Close to the actual temperature")
+    if found.feelsLike < found.temperature return tr("Wind makes it feel colder")
+    tr("Humidity makes it feel warmer")
+}
+
+fn visibilityText(metres f64, imperial bool) String {
+    if imperial return i18n.FormatFixed(metres / 1609.34, 0) + " mi"
+    if metres >= 10000.0 return i18n.FormatFixed(metres / 1000.0, 0) + " km"
+    i18n.FormatFixed(metres / 1000.0, 1) + " km"
+}
+
+/// Fills a translated text whose number is written without decimals.
+fn fillNumber(template String, value f64) String {
+    i18n.Fill1(texts.Replace(template, "%.0f", "%s"), i18n.FormatFixed(value, 0))
+}
+
+fn tileGrid(found forecast) sit.Grid {
+    const scale = currentUnits()
+    const grid = sit.NewGrid()
+    grid.SetColumnSpacing(16)
+    grid.SetRowSpacing(16)
+    grid.SetColumnHomogeneous(true)
+    var board = tiles { grid = grid count = 0 }
+    const days = todayOnly(found)
+    const known = days.Len() > 0
+    if known { board.add(sunTile(found, col.At(days, 0))) }
+    board.add(windTile(found, scale))
+    if found.uv >= 0.0 {
+        const peak = if known { fillNumber(tr("Today's peak %.0f"), col.At(days, 0).uvPeak) } else { "" }
+        board.add(simpleTile(tr("UV Index"), i18n.FormatFixed(found.uv, 0), uvLevel(found.uv), peak))
+    }
+    board.add(simpleTile(tr("Humidity"), number(found.humidity) + "%", "", ""))
+    board.add(simpleTile(tr("Feels Like"), temperatureText(found.feelsLike), feelingText(found), ""))
+    if known {
+        board.add(simpleTile(tr("Precipitation"), i18n.FormatFixed(col.At(days, 0).precipitation, 1) + " " + scale.precipitationSymbol(),
+            tr("Expected today"), ""))
+    }
+    board.add(simpleTile(tr("Pressure"), i18n.FormatFixed(found.pressure, 0) + " hPa", "", ""))
+    if found.visibility >= 0.0 {
+        board.add(simpleTile(tr("Visibility"), visibilityText(found.visibility, scale.isImperial()), "", ""))
+    }
+    grid
+}
+
+fn todayOnly(found forecast) col.Vec<dayForecast> {
+    var days = col.NewVec<dayForecast>()
+    match found.today() {
+        Some(day): days.Push($day)
+        None: {}
+    }
+    days
+}
+
+fn tileBox(title String) sit.Box {
+    const box = card(title)
+    box.AddCssClass("weather-tile")
+    box
+}
+
+fn wrappedLabel(value String) sit.Label {
+    const label = startLabel(value, "dim-label")
+    label.SetWrap(true)
+    label
+}
+
+fn simpleTile(title String, value String, detail String, extra String) sit.Box {
+    const box = tileBox(title)
+    box.Append(startLabel(value, "weather-tile-value"))
+    if detail != "" { box.Append(wrappedLabel(detail)) }
+    if extra != "" { box.Append(wrappedLabel(extra)) }
+    box
+}
+
+fn momentText(moment Option<gio.DateTime>) String {
+    match moment {
+        Some(found): hourText(found)
+        None: "--"
+    }
+}
+
+fn sunTile(found forecast, today dayForecast) sit.Box {
+    const box = tileBox(tr("Sunrise and Sunset"))
+    box.Append(newSunArc(sunProgress(found.now, today.sunrise, today.sunset)))
+    const times = sit.NewBox(.Horizontal, 0)
+    const rise = startLabel(momentText(today.sunrise), "weather-tile-small")
+    rise.SetHexpand(true)
+    const fall = styledLabel(momentText(today.sunset), "weather-tile-small")
+    fall.SetXalign(1.0)
+    times.Append(rise)
+    times.Append(fall)
+    box.Append(times)
+    var daylight = i18n.Fill1(tr("Daylight %s"), durationText(today.daylight))
+    if found.days.Len() > 1 && today.daylight > 0.0 {
+        const change = rounded((col.At(found.days, 1).daylight - today.daylight) / 60.0)
+        if change > 0 {
+            daylight = daylight + ", " + i18n.Fill1(
+                i18n.TrNIn("singularity-weather", "tomorrow %d minute longer", "tomorrow %d minutes longer", change), number(change))
+        }
+        if change < 0 {
+            const less = 0 - change
+            daylight = daylight + ", " + i18n.Fill1(
+                i18n.TrNIn("singularity-weather", "tomorrow %d minute shorter", "tomorrow %d minutes shorter", less), number(less))
+        }
+    }
+    box.Append(wrappedLabel(daylight))
+    box
+}
+
+fn windTile(found forecast, scale units) sit.Box {
+    const box = tileBox(tr("Wind"))
+    const row = sit.NewBox(.Horizontal, 14)
+    row.Append(newCompass(found.windDirection))
+    const lines = sit.NewBox(.Vertical, 2)
+    lines.SetValign(.Center)
+    lines.Append(startLabel(i18n.FormatFixed(found.windSpeed, 0) + " " + scale.speedSymbol(), "weather-tile-value"))
+    lines.Append(startLabel(i18n.Fill1(tr("From %s"), compassName(found.windDirection)), "dim-label"))
+    if found.windGusts > found.windSpeed + 5.0 {
+        const gusts = i18n.Fill2(texts.Replace(tr("Gusts %.0f %s"), "%.0f", "%s"), i18n.FormatFixed(found.windGusts, 0), scale.speedSymbol())
+        lines.Append(startLabel(gusts, "dim-label"))
+    }
+    row.Append(lines)
+    box.Append(row)
+    box
+}

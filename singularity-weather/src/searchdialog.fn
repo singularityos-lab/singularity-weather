@@ -1,0 +1,206 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import std.text
+import texts
+
+struct searchDialog {
+    owner weatherWindow
+    dialog sinty.AppDialog
+    entry sit.SearchEntry
+    results sit.ListBox
+    status sit.Label
+}
+
+/// The state of the open search: the armed delay, the running search and its places.
+struct searchProgress {
+    pending u32
+    generation i32
+    found col.Vec<place>
+}
+
+@threadlocal
+var searching searchProgress = searchProgress { pending = 0 generation = 0 found = col.NewVec<place>() }
+
+fn noSpellcheckNoEmoji() u32 { 514 }
+
+fn newSearchDialog(owner weatherWindow) searchDialog {
+    const dialog = sinty.NewApplicationDialog(.Some(weatherHost().Application.Native), tr("Add Place"), 480, true)
+    dialog.Window.SetDefaultSize(480, 560)
+    const box = sit.NewBox(.Vertical, 10)
+    box.SetMarginStart(18)
+    box.SetMarginEnd(18)
+    box.SetMarginBottom(16)
+    box.SetMarginTop(4)
+
+    const entry = sit.NewSearchEntry()
+    entry.SetPlaceholderText(tr("City, town, village or coordinates"))
+    entry.SetInputHints(noSpellcheckNoEmoji())
+    box.Append(entry)
+
+    const here = sit.NewButton()
+    const inside = sit.NewBox(.Horizontal, 8)
+    inside.Append(sit.NewImageFromIconName("find-location-symbolic"))
+    inside.Append(sit.NewLabel(tr("Use My Current Location")))
+    here.SetChild(inside)
+    here.AddCssClass("flat")
+    here.SetHalign(.Start)
+    box.Append(here)
+
+    const status = sit.NewLabel("")
+    status.SetWrap(true)
+    status.SetXalign(0.0)
+    status.AddCssClass("dim-label")
+    status.SetVisible(false)
+    box.Append(status)
+
+    const results = sit.NewListBox()
+    results.AddCssClass("boxed-list")
+    results.SetSelectionMode(.None)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetVexpand(true)
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetChild(results)
+    box.Append(scroll)
+
+    const help = sit.NewLabel(tr("Places come from GeoNames, and forecasts are calculated for exact coordinates. If a place is missing, search for the nearest town or type its coordinates, for example 45.46, 9.19."))
+    help.SetWrap(true)
+    help.SetXalign(0.0)
+    help.AddCssClass("dim-label")
+    help.AddCssClass("caption")
+    box.Append(help)
+    dialog.Content.Append(box)
+
+    const made = searchDialog { owner = owner dialog = dialog entry = entry results = results status = status }
+    searching.Edit(fn(&held searchProgress) void {
+        held.generation += 1
+        held.found.Clear()
+    })
+    discard entry.OnSearchChanged(fn() void capture(made) { made.queueSearch() })
+    discard entry.OnActivate(fn() void capture(results) {
+        const first = results.GetRowAtIndex(0) else { return }
+        discard first.Activate()
+    })
+    discard here.OnClicked(fn() void capture(made) { made.useLocation() })
+    discard results.OnRowActivated(fn(row sit.ListBoxRow) void capture(made) {
+        const at = row.GetIndex()
+        const chosen = searching.With(fn(held searchProgress) Option<place> capture(at) {
+            if at < 0 || at >= held.found.Len() return .None
+            .Some(col.At(held.found, at))
+        }) else { return }
+        made.accept(chosen)
+    })
+    discard dialog.Window.OnMap(fn() void capture(entry) { discard entry.GrabFocus() })
+    discard dialog.Window.OnDestroy(fn() void { cancelDelay() })
+    made
+}
+
+fn cancelDelay() void {
+    const pending = searching.Edit(fn(&held searchProgress) u32 {
+        const armed u32 = held.pending
+        held.pending = 0
+        armed
+    })
+    if pending != 0 { discard sit.RemoveSource(pending) }
+}
+
+fn searchGeneration() i32 { searching.With(fn(held searchProgress) i32 { held.generation }) }
+
+methods searchDialog {
+    fn handle(self) searchDialog {
+        searchDialog { owner = self.owner dialog = self.dialog entry = self.entry results = self.results status = self.status }
+    }
+
+    fn accept(self, where place) void {
+        self.owner.addPlace(where)
+        self.dialog.CloseDialog()
+    }
+
+    fn queueSearch(self) void {
+        cancelDelay()
+        const panel = self.handle()
+        const source = sit.AddTimeout(sit.PriorityDefault(), 350, fn() bool capture(panel) {
+            searching.Edit(fn(&held searchProgress) void { held.pending = 0 })
+            panel.search(panel.entry.GetText())
+            false
+        })
+        searching.Edit(fn(&held searchProgress) void capture(source) { held.pending = source })
+    }
+
+    fn showStatus(self, value String) void {
+        self.status.SetLabel(value)
+        self.status.SetVisible(value != "")
+    }
+
+    fn clearResults(self) void {
+        self.results.RemoveAll()
+        searching.Edit(fn(&held searchProgress) void { held.found.Clear() })
+    }
+
+    fn search(self, typed String) void {
+        const generation = searching.Edit(fn(&held searchProgress) i32 {
+            held.generation += 1
+            held.generation
+        })
+        if text.ByteLen(texts.Trim(typed)) < 2 {
+            self.clearResults()
+            self.showStatus("")
+            return
+        }
+        self.showStatus(tr("Searching"))
+        const panel = self.handle()
+        searchPlaces(typed, fn($result Result<col.Vec<place>, String>) void capture(panel, generation) {
+            if generation != searchGeneration() || !panel.dialog.Window.IsAlive() {
+                discard result
+                return
+            }
+            match result {
+                Ok(found): panel.showPlaces(found)
+                Err(problem): panel.showStatus(problem)
+            }
+        })
+    }
+
+    fn showPlaces(self, found col.Vec<place>) void {
+        self.clearResults()
+        self.showStatus(if found.Len() == 0 { tr("No places found. Try a nearby town or type coordinates.") } else { "" })
+        const results = self.results
+        found.Each(fn(index i32, where place) void capture(results) {
+            discard index
+            const row = sit.NewListBoxRow()
+            const box = sit.NewBox(.Vertical, 2)
+            box.SetMarginTop(8)
+            box.SetMarginBottom(8)
+            box.SetMarginStart(12)
+            box.SetMarginEnd(12)
+            const name = sit.NewLabel(where.name)
+            name.SetXalign(0.0)
+            box.Append(name)
+            const region = where.subtitle()
+            const detail = captionLabel(if region != "" { region + " · " + where.coordinates() } else { where.coordinates() })
+            detail.SetXalign(0.0)
+            box.Append(detail)
+            row.SetChild(box)
+            results.Append(row)
+        })
+        searching.Edit(fn(&held searchProgress) void capture(found) { held.found = col.CloneVec(found) })
+    }
+
+    fn useLocation(self) void {
+        self.showStatus(tr("Finding your location"))
+        const panel = self.handle()
+        locate(fn($result Result<place, String>) void capture(panel) {
+            match result {
+                Ok(where): panel.accept(where)
+                Err(problem): {
+                    if panel.dialog.Window.IsAlive() {
+                        panel.showStatus(i18n.Fill1(tr("Location unavailable: %s. Search for your town."), problem))
+                    }
+                }
+            }
+        })
+    }
+}

@@ -1,0 +1,100 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit
+import std.format
+import sit.gio as gio
+import std.text
+
+fn forecastInterface() String { "dev.sinty.Weather1" }
+
+fn forecastPath() String { "/dev/sinty/weather/Forecast" }
+
+fn forecastXml() String {
+    "<node><interface name=\"dev.sinty.Weather1\"><method name=\"ForecastAt\">" +
+    "<arg type=\"s\" name=\"location\" direction=\"in\"/><arg type=\"x\" name=\"unix_time\" direction=\"in\"/>" +
+    "<arg type=\"s\" name=\"label\" direction=\"out\"/><arg type=\"s\" name=\"icon\" direction=\"out\"/>" +
+    "<arg type=\"d\" name=\"temperature\" direction=\"out\"/><arg type=\"i\" name=\"precipitation\" direction=\"out\"/>" +
+    "<arg type=\"s\" name=\"place\" direction=\"out\"/></method></interface></node>"
+}
+
+@threadlocal
+var forecastExport Option<own sinty.Export> = .None
+
+/// Offers the forecast of a place at a time to other applications.
+fn exportForecast(bus sinty.Bus) void {
+    const made = bus.Export(forecastPath(), forecastXml(), forecastInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void {
+        if !text.Equal(call.Method, "ForecastAt") {
+            call.FailUnknownMethod()
+            return
+        }
+        answerForecast(call, parameters.At(0).Text(), parameters.At(1).Int64())
+    }) else problem {
+        sit.Warning("", "Weather: cannot export the forecast: " + problem)
+        return
+    }
+    var pending Option<own sinty.Export> = .Some($made)
+    forecastExport.Edit(fn(&held Option<own sinty.Export>) void capture(&pending) { held = replace pending with .None })
+}
+
+fn withdrawForecast() void { forecastExport.Edit(fn(&held Option<own sinty.Export>) void { held = .None }) }
+
+fn answerForecast(call sinty.Invocation, location String, time i64) void {
+    weatherHost().Hold()
+    const reply = call.DeferReply()
+    const wanted = text.Copy(location)
+    searchPlaces(location, fn($result Result<col.Vec<place>, String>) void capture($reply, $wanted, time) {
+        const found = result else problem {
+            reply(.Err(problem))
+            weatherHost().Release()
+            return
+        }
+        if found.Len() == 0 {
+            reply(.Err("No place matches " + wanted))
+            weatherHost().Release()
+            return
+        }
+        const where = col.At(found, 0)
+        const name = text.Copy(where.name)
+        const scale = unitsOf(weatherSettings().GetString("units"))
+        fetchForecast(where, scale, fn($result Result<forecast, String>) void capture($reply, $name, time) {
+            match result {
+                Ok(weather): reply(forecastAt(weather, name, time))
+                Err(problem): reply(.Err($problem))
+            }
+            weatherHost().Release()
+        })
+    })
+}
+
+fn forecastAt(weather forecast, name String, time i64) Result<sinty.Variant, String> {
+    var best Option<hourForecast> = .None
+    var gap i64 = 9223372036854775807
+    weather.hours.Each(fn(index i32, hour hourForecast) void capture(&best, &gap, time) {
+        discard index
+        const difference = hour.time.ToUnix() - time
+        var distance i64 = difference
+        if distance < 0 { distance = 0 - distance }
+        if distance < gap {
+            gap = distance
+            best = .Some(hour.Clone())
+        }
+    })
+    const hour = best else { return .Err(missingForecast(time)) }
+    if gap > 3 * 3600 return .Err(missingForecast(time))
+    const shown = describeCondition(hour.code, hour.day)
+    var answer = sinty.NewVariantBuilder("(ssdis)")
+    answer.Add(sinty.VariantText(shown.label))
+    answer.Add(sinty.VariantText(shown.icon))
+    answer.Add(sinty.VariantDouble(hour.temperature))
+    answer.Add(sinty.VariantInt32(hour.chance))
+    answer.Add(sinty.VariantText(name))
+    .Ok(answer.End())
+}
+
+fn missingForecast(time i64) String {
+    const when = gio.NewDateTimeFromUnixUtc(time) else { return "No forecast for " + format.I64(time) }
+    const shown = when.FormatIso8601() else { return "No forecast for " + format.I64(time) }
+    "No forecast for " + shown
+}

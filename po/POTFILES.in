@@ -1,5 +1,5 @@
-src/app.vala
-src/window.vala
-src/model.vala
-src/service.vala
-src/charts.vala
+legacy/src/app.vala
+legacy/src/window.vala
+legacy/src/model.vala
+legacy/src/service.vala
+legacy/src/charts.vala

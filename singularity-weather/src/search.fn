@@ -1,0 +1,280 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// The answers of the desktop search kept while Weather runs.
+struct searchMemory {
+    generation u32
+    lookups col.Map<col.Vec<place>>
+    now col.Map<forecast>
+}
+
+@threadlocal
+var searched searchMemory = searchMemory { generation = 0 lookups = col.NewMap<col.Vec<place>>() now = col.NewMap<forecast>() }
+
+/// Reads the place asked for, when the search starts with the word weather.
+fn weatherQuery(terms texts.List) Option<String> {
+    if terms.Len() < 2 return .None
+    const first = gio.Utf8Casefold(terms.At(0))
+    if first != "weather" && first != "meteo" && first != gio.Utf8Casefold(tr("weather")) return .None
+    var rest = texts.NewList()
+    var index = 1
+    while index < terms.Len() {
+        rest.Append(terms.At(index))
+        index += 1
+    }
+    const wanted = texts.Trim(texts.Join(rest, " "))
+    if characters(wanted) < 2 return .None
+    .Some(wanted)
+}
+
+fn encodePlace(where place) String {
+    reals.Fixed(where.latitude, 5) + "\n" + reals.Fixed(where.longitude, 5) + "\n" + where.name + "\n" + where.region + "\n" + where.country
+}
+
+fn decodePlace(id String) Option<place> {
+    const parts = texts.Split(id, 10)
+    if parts.Len() != 5 return .None
+    .Some(newPlace(parts.At(2), parts.At(3), parts.At(4), realOf(parts.At(0)), realOf(parts.At(1))))
+}
+
+fn answerSearch(call sinty.SearchCall) void {
+    if call.Method == "GetInitialResultSet" || call.Method == "GetSubsearchResultSet" {
+        findResults(call)
+        return
+    }
+    if call.Method == "GetResultMetas" {
+        describeResults(call)
+        return
+    }
+    if call.Method == "ActivateResult" {
+        match decodePlace(call.Id) {
+            Some(found): openPlace(found)
+            None: {}
+        }
+    }
+    if call.Method == "LaunchSearch" {
+        discard mainWindow()
+        openSearch()
+    }
+    sinty.ReplySearchDone(call)
+}
+
+fn currentGeneration() u32 { searched.With(fn(held searchMemory) u32 { held.generation }) }
+
+fn knownPlaces(key String) Option<col.Vec<place>> {
+    searched.With(fn(held searchMemory) Option<col.Vec<place>> capture(key) {
+        var found Option<col.Vec<place>> = .None
+        discard held.lookups.Visit(key, fn(list col.Vec<place>) void capture(&found) { found = .Some(col.CloneVec(list)) })
+        found
+    })
+}
+
+fn resultIds(found col.Vec<place>) texts.List {
+    var ids = texts.NewList()
+    found.Each(fn(index i32, where place) void capture(&ids) { if index < 3 { ids.Append(encodePlace(where)) } })
+    ids
+}
+
+fn findResults(call sinty.SearchCall) void {
+    const wanted = weatherQuery(call.Terms) else {
+        sinty.ReplySearchResults(call, texts.NewList())
+        return
+    }
+    const generation = searched.Edit(fn(&held searchMemory) u32 {
+        held.generation += 1
+        held.generation
+    })
+    match knownPlaces(gio.Utf8Casefold(wanted)) {
+        Some(found): {
+            sinty.ReplySearchResults(call, resultIds(found))
+            return
+        }
+        None: {}
+    }
+    const kept = sinty.KeepSearchCall(call)
+    discard sit.AddTimeout(sit.PriorityDefault(), 400, fn() bool capture($kept, $wanted, generation) {
+        if currentGeneration() != generation {
+            sinty.ReplySearchResults(kept, texts.NewList())
+            return false
+        }
+        lookUpPlaces(kept, wanted, generation)
+        false
+    })
+}
+
+fn weightOf(where place, wanted String) i64 {
+    var people i64 = where.population
+    if people < 1 { people = 1 }
+    if text.Equal(gio.Utf8Casefold(where.name), wanted) return people * 10
+    people
+}
+
+fn lookUpPlaces(call sinty.SearchCall, wanted String, generation u32) void {
+    const kept = sinty.KeepSearchCall(call)
+    const key = gio.Utf8Casefold(wanted)
+    searchPlaces(wanted, fn($result Result<col.Vec<place>, String>) void capture($kept, $key, generation) {
+        const list = result else problem {
+            sit.Debug("", "Weather search: " + problem)
+            sinty.ReplySearchResults(kept, texts.NewList())
+            return
+        }
+        var found = list
+        found.Sort(fn(left place, right place) i32 capture(key) {
+            const first = weightOf(left, key)
+            const second = weightOf(right, key)
+            if first > second return -1
+            if first < second return 1
+            0
+        })
+        const ids = resultIds(found)
+        searched.Edit(fn(&held searchMemory) void capture(key, found) { held.lookups.Set(key, col.CloneVec(found)) })
+        sinty.ReplySearchResults(kept, if currentGeneration() == generation { ids } else { texts.NewList() })
+    })
+}
+
+/// The metas of a call that still waits for some readings.
+struct pendingMetas {
+    call sinty.SearchCall
+    ids texts.List
+    waiting i32
+    deadline u32
+}
+
+@threadlocal
+var describing col.Map<pendingMetas> = col.NewMap<pendingMetas>()
+
+@threadlocal
+var describeSerial u32 = 0
+
+fn hasReading(id String) bool { searched.With(fn(held searchMemory) bool capture(id) { held.now.Has(id) }) }
+
+fn describeResults(call sinty.SearchCall) void {
+    const scale = unitsOf(weatherSettings().GetString("units"))
+    var missing = col.NewVec<place>()
+    var names = texts.NewList()
+    var index = 0
+    while index < call.Ids.Len() {
+        const id = call.Ids.At(index)
+        index += 1
+        if hasReading(id) continue
+        match decodePlace(id) {
+            Some(found): {
+                missing.Push($found)
+                names.Append($id)
+            }
+            None: {}
+        }
+    }
+    if missing.Len() == 0 {
+        replyMetas(call, call.Ids, scale)
+        return
+    }
+    const serial = describeSerial.Edit(fn(&held u32) u32 {
+        const next = held + 1
+        held = next
+        next
+    })
+    const key = "metas-" + format.U64(u64.From(serial))
+    const late = text.Copy(key)
+    const deadline = sit.AddTimeout(sit.PriorityDefault(), 1800, fn() bool capture($late) {
+        finishMetas(late, true)
+        false
+    })
+    const waiting = missing.Len()
+    var pending Option<pendingMetas> = .Some(pendingMetas {
+        call = sinty.KeepSearchCall(call) ids = call.Ids.Copy() waiting = waiting deadline = deadline
+    })
+    describing.Edit(fn(&held col.Map<pendingMetas>) void capture(key, &pending) {
+        match replace pending with .None {
+            Some(entry): held.Set(key, $entry)
+            None: {}
+        }
+    })
+    missing.Each(fn(at i32, where place) void capture(names, key, scale) {
+        const id = names.At(at)
+        const owner = text.Copy(key)
+        fetchCurrent(where, scale, fn($result Result<forecast, String>) void capture($id, $owner) {
+            match result {
+                Ok(found): {
+                    var reading Option<forecast> = .Some($found)
+                    searched.Edit(fn(&held searchMemory) void capture(id, &reading) {
+                        match replace reading with .None {
+                            Some(weather): held.now.Set(id, $weather)
+                            None: {}
+                        }
+                    })
+                }
+                Err(problem): sit.Debug("", "Weather search: " + problem)
+            }
+            finishMetas(owner, false)
+        })
+    })
+}
+
+fn finishMetas(key String, late bool) void {
+    const ready = describing.Edit(fn(&held col.Map<pendingMetas>) Option<pendingMetas> capture(key, late) {
+        var complete = late
+        discard held.Edit(key, fn(&entry pendingMetas) void capture(&complete, late) {
+            if late { entry.deadline = 0 }
+            entry.waiting -= 1
+            if entry.waiting <= 0 { complete = true }
+        })
+        if !complete return .None
+        held.Remove(key)
+    }) else { return }
+    if ready.deadline != 0 { discard sit.RemoveSource(ready.deadline) }
+    replyMetas(ready.call, ready.ids, unitsOf(weatherSettings().GetString("units")))
+}
+
+fn replyMetas(call sinty.SearchCall, ids texts.List, scale units) void {
+    var metas = sinty.NewSearchMetas()
+    var index = 0
+    while index < ids.Len() {
+        const id = ids.At(index)
+        index += 1
+        const where = decodePlace(id) else { continue }
+        metas.Add(resultMeta(id, where, scale))
+    }
+    sinty.ReplySearchMetas(call, &metas)
+}
+
+fn resultMeta(id String, where place, scale units) sinty.SearchMeta {
+    const region = where.subtitle()
+    const reading = searched.With(fn(held searchMemory) Option<forecast> capture(id) { col.Get<forecast>(held.now, id) }) else {
+        return sinty.SearchMeta {
+            Id = text.Copy(id) Name = i18n.Fill1(tr("Weather in %s"), where.name)
+            Description = if region != "" { region } else { where.coordinates() }
+            Icon = "weather-few-clouds" Score = 0.0
+        }
+    }
+    const shown = reading.shownNow()
+    const name = temperatureText(reading.temperature) + (if scale.isImperial() { "F" } else { "C" }) + ", " + shown.label
+    var description = if region != "" { where.name + ", " + region } else { text.Copy(where.name) }
+    match reading.today() {
+        Some(today): {
+            description = i18n.Fill3(tr("%s. High %s, low %s"), description, temperatureText(today.high), temperatureText(today.low))
+        }
+        None: {}
+    }
+    sinty.SearchMeta { Id = text.Copy(id) Name = name Description = description Icon = text.Copy(shown.icon) Score = 0.0 }
+}
+
+fn characters(value String) i32 {
+    var count = 0
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const unit = texts.ByteAt(value, index)
+        if unit < 128 || unit >= 192 { count += 1 }
+        index += 1
+    }
+    count
+}

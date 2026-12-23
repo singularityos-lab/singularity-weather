@@ -1,0 +1,357 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sit.gio as gio
+import std.json as tree
+import std.text
+import texts
+
+/// Why an intent failed and what to answer.
+struct intentProblem {
+    kind sinty.IntentFailure
+    message String
+}
+
+fn invalid(message String) intentProblem { intentProblem { kind = .InvalidArgument message = text.Copy(message) } }
+
+fn notFound(message String) intentProblem { intentProblem { kind = .NotFound message = text.Copy(message) } }
+
+fn failed(message String) intentProblem { intentProblem { kind = .Failed message = text.Copy(message) } }
+
+fn placeSchema() String { "{\"type\":\"object\",\"properties\":{\"place\":{\"type\":\"string\"}}}" }
+
+fn textArgument(&arguments tree.Object, key String) String { texts.Trim(json.TakeText(&arguments, key, "")) }
+
+fn currentUnits() units { unitsOf(weatherSettings().GetString("units")) }
+
+/// Finds the place meant by a name: the selected one, a saved one or the first found by the search.
+fn resolvePlace(query String, $done fn($Result<place, intentProblem>) void) void {
+    const saved = savedPlaces(weatherSettings())
+    if query == "" {
+        if saved.Len() == 0 {
+            done(.Err(notFound("no place is saved: give a place")))
+            return
+        }
+        const at = placeIndex(saved, weatherSettings().GetString("selected"))
+        done(.Ok(col.At(saved, if at < 0 { 0 } else { at })))
+        return
+    }
+    const wanted = gio.Utf8Casefold(query)
+    var same = -1
+    var starting = -1
+    saved.Each(fn(index i32, where place) void capture(wanted, &same, &starting) {
+        const name = gio.Utf8Casefold(where.name)
+        if same < 0 && text.Equal(name, wanted) { same = index }
+        if starting < 0 && text.StartsWith(name, wanted) { starting = index }
+    })
+    const at = if same >= 0 { same } else { starting }
+    if at >= 0 {
+        done(.Ok(col.At(saved, at)))
+        return
+    }
+    firstPlace(query, $done)
+}
+
+fn firstPlace(query String, $done fn($Result<place, intentProblem>) void) void {
+    const asked = text.Copy(query)
+    searchPlaces(query, fn($result Result<col.Vec<place>, String>) void capture($done, $asked) {
+        const found = result else problem {
+            done(.Err(failed(problem)))
+            return
+        }
+        if found.Len() == 0 {
+            done(.Err(notFound("no place matches " + asked)))
+            return
+        }
+        done(.Ok(col.At(found, 0)))
+    })
+}
+
+/// Reads the forecast, or the last one kept when the service cannot be reached.
+fn forecastFor(where place, $done fn($Result<forecast, intentProblem>) void) void {
+    const scale = currentUnits()
+    const wanted = where.Clone()
+    fetchForecast(where, scale, fn($result Result<forecast, String>) void capture($done, $wanted, scale) {
+        match result {
+            Ok(found): done(.Ok($found))
+            Err(problem): {
+                match cachedForecast(wanted, scale) {
+                    Some(kept): done(.Ok(kept))
+                    None: done(.Err(failed(problem)))
+                }
+            }
+        }
+    })
+}
+
+fn tenth(value f64) f64 { reals.Rounded(value * 10.0) / 10.0 }
+
+fn putText(&out json.Writer, name String, value String) void {
+    out.SetMemberName(name)
+    out.AddStringValue(value)
+}
+
+fn putReal(&out json.Writer, name String, value f64) void {
+    out.SetMemberName(name)
+    out.AddDoubleValue(value)
+}
+
+fn putInt(&out json.Writer, name String, value i32) void {
+    out.SetMemberName(name)
+    out.AddIntValue(i64.From(value))
+}
+
+fn isoText(when gio.DateTime) String {
+    const shown = when.FormatIso8601() else { return "" }
+    shown
+}
+
+fn unixText(seconds i64) String {
+    const when = gio.NewDateTimeFromUnixLocal(seconds) else { return "" }
+    isoText(when)
+}
+
+fn placeMembers(&out json.Writer, where place, weather Option<forecast>) void {
+    putText(&out, "place", where.name)
+    putText(&out, "region", where.subtitle())
+    putText(&out, "id", where.id)
+    match weather {
+        Some(found): {
+            putText(&out, "timezone", found.timezone)
+            putText(&out, "fetched_at", unixText(found.fetchedAt))
+        }
+        None: {}
+    }
+}
+
+fn dayMembers(&out json.Writer, day dayForecast) void {
+    putText(&out, "date", formatted(day.date, "%Y-%m-%d"))
+    putText(&out, "condition", describeCondition(day.code, true).label)
+    putReal(&out, "high", reals.Rounded(day.high))
+    putReal(&out, "low", reals.Rounded(day.low))
+    putInt(&out, "precipitation_chance", day.chance)
+    putReal(&out, "precipitation", tenth(day.precipitation))
+    if day.uvPeak >= 0.0 { putReal(&out, "uv", tenth(day.uvPeak)) }
+    match copyMoment(day.sunrise) {
+        Some(found): putText(&out, "sunrise", hourText(found))
+        None: {}
+    }
+    match copyMoment(day.sunset) {
+        Some(found): putText(&out, "sunset", hourText(found))
+        None: {}
+    }
+}
+
+fn answer(call sinty.AgentCall, result Result<String, intentProblem>) void {
+    match result {
+        Ok(found): sinty.ReplyIntent(call, found)
+        Err(problem): sinty.FailIntent(call, problem.kind, problem.message)
+    }
+    weatherHost().Release()
+}
+
+/// Answers an intent with the forecast of the place it names.
+fn answerForecastOf(call sinty.AgentCall, query String, $report fn(place, forecast) String) void {
+    weatherHost().Hold()
+    const kept = sinty.KeepAgentCall(call)
+    resolvePlace(query, fn($result Result<place, intentProblem>) void capture($kept, $report) {
+        const where = result else problem {
+            answer(kept, .Err(problem))
+            return
+        }
+        const wanted = where.Clone()
+        forecastFor(wanted, fn($result Result<forecast, intentProblem>) void capture($kept, $report, $where) {
+            match result {
+                Ok(found): answer(kept, .Ok(report(where, found)))
+                Err(problem): answer(kept, .Err($problem))
+            }
+        })
+    })
+}
+
+fn nowReport(where place, found forecast) String {
+    const scale = currentUnits()
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    placeMembers(&out, where, .Some(found.Clone()))
+    putText(&out, "time", isoText(found.now))
+    putText(&out, "condition", found.shownNow().label)
+    putReal(&out, "temperature", reals.Rounded(found.temperature))
+    putReal(&out, "feels_like", reals.Rounded(found.feelsLike))
+    putText(&out, "temperature_unit", scale.temperatureSymbol())
+    putInt(&out, "humidity", found.humidity)
+    putReal(&out, "wind", reals.Rounded(found.windSpeed))
+    putReal(&out, "wind_gusts", reals.Rounded(found.windGusts))
+    putText(&out, "wind_from", compassName(found.windDirection))
+    putText(&out, "speed_unit", scale.speedSymbol())
+    putReal(&out, "precipitation", tenth(found.precipitation))
+    putText(&out, "precipitation_unit", scale.precipitationSymbol())
+    putReal(&out, "pressure", reals.Rounded(found.pressure))
+    if found.uv >= 0.0 { putText(&out, "uv", i18n.FormatFixed(found.uv, 0) + " " + uvLevel(found.uv)) }
+    match found.today() {
+        Some(today): {
+            out.SetMemberName("today")
+            out.BeginObject()
+            dayMembers(&out, today)
+            out.EndObject()
+        }
+        None: {}
+    }
+    out.EndObject()
+    out.Text()
+}
+
+fn clampedCount(value i64, low i64, high i64) i32 {
+    var kept = value
+    if kept < low { kept = low }
+    if kept > high { kept = high }
+    const small = i32.From(kept) else { 0 }
+    small
+}
+
+fn daysReport(where place, found forecast, days i32, hours i32) String {
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    placeMembers(&out, where, .Some(found.Clone()))
+    putText(&out, "temperature_unit", currentUnits().temperatureSymbol())
+    out.SetMemberName("days")
+    out.BeginArray()
+    found.days.Each(fn(index i32, day dayForecast) void capture(&out, days) {
+        if index >= days return
+        out.BeginObject()
+        dayMembers(&out, day)
+        out.EndObject()
+    })
+    out.EndArray()
+    if hours > 0 {
+        out.SetMemberName("hours")
+        out.BeginArray()
+        const from = found.now.ToUnix() - 3600
+        var count = 0
+        found.hours.Each(fn(index i32, hour hourForecast) void capture(&out, &count, hours, from) {
+            discard index
+            if hour.time.ToUnix() < from || count >= hours return
+            count += 1
+            out.BeginObject()
+            putText(&out, "time", isoText(hour.time))
+            putText(&out, "condition", describeCondition(hour.code, hour.day).label)
+            putReal(&out, "temperature", reals.Rounded(hour.temperature))
+            putInt(&out, "precipitation_chance", hour.chance)
+            out.EndObject()
+        })
+        out.EndArray()
+    }
+    out.EndObject()
+    out.Text()
+}
+
+fn answerDays(call sinty.AgentCall) void {
+    var arguments = sinty.AgentArguments(call)
+    const query = textArgument(&arguments, "place")
+    const days = clampedCount(json.TakeInt(&arguments, "days", 7), 1, 16)
+    const hours = clampedCount(json.TakeInt(&arguments, "hours", 0), 0, 48)
+    answerForecastOf(call, query, fn(where place, found forecast) String capture(days, hours) { daysReport(where, found, days, hours) })
+}
+
+fn savedReport(where place) String {
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    placeMembers(&out, where, .None)
+    out.SetMemberName("saved")
+    out.AddBooleanValue(true)
+    out.EndObject()
+    out.Text()
+}
+
+fn keepPlace(where place) Result<String, intentProblem> {
+    match currentWindow() {
+        Some(window): window.addPlace(where)
+        None: {
+            const settings = weatherSettings()
+            var saved = savedPlaces(settings)
+            if placeIndex(saved, where.id) < 0 { saved.Push(where.Clone()) }
+            storePlaces(settings, saved, where.id)
+        }
+    }
+    if placeIndex(savedPlaces(weatherSettings()), where.id) < 0 return .Err(failed("the place was not saved"))
+    .Ok(savedReport(where))
+}
+
+fn answerAdd(call sinty.AgentCall) void {
+    weatherHost().Hold()
+    var arguments = sinty.AgentArguments(call)
+    const query = textArgument(&arguments, "place")
+    if query == "" {
+        answer(call, .Err(invalid("give a place")))
+        return
+    }
+    const kept = sinty.KeepAgentCall(call)
+    firstPlace(query, fn($result Result<place, intentProblem>) void capture($kept) {
+        match result {
+            Ok(where): answer(kept, keepPlace(where))
+            Err(problem): answer(kept, .Err($problem))
+        }
+    })
+}
+
+fn answerShow(call sinty.AgentCall) void {
+    weatherHost().Hold()
+    var arguments = sinty.AgentArguments(call)
+    const query = textArgument(&arguments, "place")
+    const kept = sinty.KeepAgentCall(call)
+    resolvePlace(query, fn($result Result<place, intentProblem>) void capture($kept) {
+        const where = result else problem {
+            answer(kept, .Err(problem))
+            return
+        }
+        if placeIndex(savedPlaces(weatherSettings()), where.id) >= 0 {
+            mainWindow().selectPlace(where.id)
+        } else {
+            openPlace(where)
+        }
+        answer(kept, .Ok(savedReport(where)))
+    })
+}
+
+fn placesReport() String {
+    const settings = weatherSettings()
+    const selected = settings.GetString("selected")
+    var out = json.NewWriter(false)
+    out.BeginArray()
+    savedPlaces(settings).Each(fn(index i32, where place) void capture(&out, selected) {
+        discard index
+        out.BeginObject()
+        putText(&out, "id", where.id)
+        putText(&out, "place", where.name)
+        putText(&out, "region", where.subtitle())
+        out.SetMemberName("selected")
+        out.AddBooleanValue(text.Equal(where.id, selected))
+        out.EndObject()
+    })
+    out.EndArray()
+    out.Text()
+}
+
+/// Offers what Weather can do to the assistants of the desktop.
+fn installIntents(host sinty.AppHost) void {
+    host.AddIntent("weather_places", "List the places saved in Weather, with the one shown first.",
+        "{\"type\":\"object\",\"properties\":{}}", .Read, fn(call sinty.AgentCall) void { sinty.ReplyIntent(call, placesReport()) })
+    host.AddIntent("weather_now", "The weather right now and today's range for a place: a saved place, any city, or the selected place when none is given.",
+        placeSchema(), .Read, fn(call sinty.AgentCall) void {
+            var arguments = sinty.AgentArguments(call)
+            const query = textArgument(&arguments, "place")
+            answerForecastOf(call, query, fn(where place, found forecast) String { nowReport(where, found) })
+        })
+    host.AddIntent("weather_forecast", "The forecast for a place, day by day for up to 16 days (7 by default), and hour by hour for up to 48 hours when hours is given.",
+        "{\"type\":\"object\",\"properties\":{\"place\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"},\"hours\":{\"type\":\"integer\"}}}",
+        .Read, fn(call sinty.AgentCall) void { answerDays(call) })
+    host.AddIntent("weather_add_place", "Save a place in Weather by name and show it first.",
+        "{\"type\":\"object\",\"properties\":{\"place\":{\"type\":\"string\"}},\"required\":[\"place\"]}",
+        .Undoable, fn(call sinty.AgentCall) void { answerAdd(call) })
+    host.AddIntent("weather_show", "Open the Weather window on a place; a place that is not saved yet gets saved.",
+        placeSchema(), .Undoable, fn(call sinty.AgentCall) void { answerShow(call) })
+}

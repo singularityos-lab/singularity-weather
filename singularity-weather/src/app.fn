@@ -1,0 +1,445 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+struct weatherState {
+    host Option<sinty.AppHost>
+    settings Option<gio.Settings>
+    window Option<weatherWindow>
+    pending String
+    fallback u32
+    refreshing bool
+}
+
+@threadlocal
+var weather weatherState = weatherState {
+    host = .None settings = .None window = .None pending = "" fallback = 0 refreshing = false
+}
+
+fn weatherId() String { "dev.sinty.weather" }
+
+fn keepHost(host sinty.AppHost) void {
+    const kept = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) }
+    weather.Edit(fn(&held weatherState) void capture($kept) { held.host = .Some(kept) })
+}
+
+fn weatherHost() sinty.AppHost {
+    const host = weather.With(fn(held weatherState) Option<sinty.AppHost> {
+        match held.host {
+            Some(found): .Some(sinty.AppHost { Application = sinty.ApplicationHandle(found.Application) })
+            None: .None
+        }
+    }) else { panic("Weather is not running") }
+    host
+}
+
+fn weatherSettings() gio.Settings {
+    const settings = weather.With(fn(held weatherState) Option<gio.Settings> {
+        match held.settings {
+            Some(found): .Some(found.Share())
+            None: .None
+        }
+    }) else { panic("the settings of Weather are missing") }
+    settings
+}
+
+fn currentWindow() Option<weatherWindow> { weather.With(fn(held weatherState) Option<weatherWindow> { held.window }) }
+
+fn adoptWindow(made weatherWindow) void {
+    weather.Edit(fn(&held weatherState) void capture(made) { held.window = .Some(made) })
+    const native = made.window.Window
+    discard native.OnDestroy(fn() void capture(native) {
+        weather.Edit(fn(&held weatherState) void capture(native) {
+            const same = match held.window {
+                Some(found): sameWidget(found.window.Window.Id(), native.Id())
+                None: false
+            }
+            if same { held.window = .None }
+        })
+    })
+}
+
+fn mainWindow() weatherWindow {
+    match currentWindow() {
+        Some(found): {
+            found.window.Window.Present()
+            return found
+        }
+        None: {}
+    }
+    const made = newWeatherWindow(weatherHost())
+    adoptWindow(made)
+    made.window.Window.Present()
+    made
+}
+
+fn openSearch() void { discard mainWindow().openSearch() }
+
+fn openPlace(where place) void { mainWindow().addPlace(where) }
+
+fn runPending(name String) void {
+    if name == "add-place" {
+        openSearch()
+        return
+    }
+    mainWindow().window.RunCommand("use-location")
+}
+
+fn takePending() String { weather.Edit(fn(&held weatherState) String { replace held.pending with "" }) }
+
+fn runAwaited() void {
+    const fallback = weather.Edit(fn(&held weatherState) u32 {
+        const armed u32 = held.fallback
+        held.fallback = 0
+        armed
+    })
+    if fallback != 0 { discard sit.RemoveSource(fallback) }
+    const name = takePending()
+    if name != "" { runPending(name) }
+}
+
+/// Shows the window and, once it is active, runs what the command line asked for.
+fn showWindow() weatherWindow {
+    const shown = mainWindow()
+    const waiting = weather.With(fn(held weatherState) bool { !text.IsEmpty(held.pending) })
+    if !waiting return shown
+    const native = shown.window.Window
+    if native.IsActive() {
+        runAwaited()
+        return shown
+    }
+    const fallback = sit.AddTimeout(sit.PriorityDefault(), 1500, fn() bool {
+        weather.Edit(fn(&held weatherState) void { held.fallback = 0 })
+        runAwaited()
+        false
+    })
+    weather.Edit(fn(&held weatherState) void capture(fallback) { held.fallback = fallback })
+    discard native.OnNotify("is-active", fn() void capture(native) { if native.IsActive() { runAwaited() } })
+    shown
+}
+
+fn keepSnapshot() void { writeSnapshot(weatherSettings()) }
+
+/// Reads again the forecasts older than 25 minutes, one after the other, and writes the snapshot.
+fn refreshSnapshot() void {
+    const busy = weather.Edit(fn(&held weatherState) bool {
+        const running = held.refreshing
+        held.refreshing = true
+        running
+    })
+    if busy return
+    weatherHost().Hold()
+    refreshPlaceAt(savedPlaces(weatherSettings()), 0, unitsOf(weatherSettings().GetString("units")), gio.GetRealTime() / 1000000)
+}
+
+fn refreshPlaceAt(list col.Vec<place>, start i32, scale units, now i64) void {
+    var index = start
+    while index < list.Len() {
+        const where = col.At(list, index)
+        index += 1
+        const fresh = match cachedForecast(where, scale) {
+            Some(kept): now - kept.fetchedAt < 1500
+            None: false
+        }
+        if fresh continue
+        const rest = col.CloneVec(list)
+        const next = index
+        fetchForecast(where, scale, fn($result Result<forecast, String>) void capture($rest, next, scale, now) {
+            match result {
+                Ok(found): { discard found.fetchedAt }
+                Err(problem): sit.Debug("", "Weather: " + problem)
+            }
+            refreshPlaceAt(rest, next, scale, now)
+        })
+        return
+    }
+    keepSnapshot()
+    weather.Edit(fn(&held weatherState) void { held.refreshing = false })
+    weatherHost().Release()
+}
+
+fn aboutSection(box sit.Box, title String, body String) void {
+    const heading = sit.NewLabel(title)
+    heading.SetXalign(0.0)
+    heading.AddCssClass("heading")
+    box.Append(heading)
+    const detail = sit.NewLabel(body)
+    detail.SetXalign(0.0)
+    detail.SetWrap(true)
+    detail.SetMaxWidthChars(52)
+    box.Append(detail)
+}
+
+fn showAboutData() void {
+    const dialog = sinty.NewApplicationDialog(.Some(weatherHost().Application.Native), tr("About the Data"), 460, true)
+    match currentWindow() {
+        Some(window): dialog.Window.SetTransientFor(window.window.Window)
+        None: {}
+    }
+    dialog.Window.SetDefaultSize(460, -1)
+    const box = sit.NewBox(.Vertical, 12)
+    box.SetMarginStart(22)
+    box.SetMarginEnd(22)
+    box.SetMarginBottom(20)
+    aboutSection(box, tr("Places"), tr("Places come from GeoNames: cities, towns and villages worldwide. Coordinates add any other point."))
+    aboutSection(box, tr("Forecasts"), tr("Forecasts come from Open-Meteo, which combines national weather models for the exact coordinates of each place. No nearby station needed."))
+    aboutSection(box, tr("Updates"), tr("Forecasts refresh every 30 minutes while Weather is open. The last one stays available offline."))
+    aboutSection(box, tr("Privacy"), tr("Open-Meteo receives only the coordinates of your places. Your current location is read only on request."))
+    const link = sit.NewLinkButtonWithLabel("https://open-meteo.com", .Some(tr("Weather data by Open-Meteo.com, licensed CC BY 4.0")))
+    link.SetHalign(.Start)
+    box.Append(link)
+    dialog.Content.Append(box)
+    dialog.OpenDialog()
+}
+
+fn weatherMenu() sit.Menu {
+    const file = sit.NewMenu()
+    file.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Add Place…"), "app.add-place"),
+        sinty.NewMenuLine(tr("Use My Location…"), "win.use-location")
+    ]))
+    file.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Close Window"), "win.close"),
+        sinty.NewMenuLine(tr("Quit"), "app.quit")
+    ]))
+    const places = sit.NewMenu()
+    places.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Move Place Up"), "win.move-up"),
+        sinty.NewMenuLine(tr("Move Place Down"), "win.move-down"),
+        sinty.NewMenuLine(tr("Remove Place"), "win.remove-place")
+    ]))
+    places.AppendSection(.None, sinty.MenuOf([sinty.NewMenuLine(tr("Settings"), "app.settings")]))
+    const shown = sit.NewMenu()
+    shown.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Previous Place"), "win.previous-place"),
+        sinty.NewMenuLine(tr("Next Place"), "win.next-place")
+    ]))
+    shown.AppendSection(.None, sinty.MenuOf([sinty.NewMenuLine(tr("Refresh"), "win.refresh")]))
+    shown.AppendSection(.None, sinty.MenuOf([sinty.NewMenuLine(tr("About the Data…"), "app.about-data")]))
+    const menu = sit.NewMenu()
+    menu.AppendSubmenu(.Some(tr("File")), file)
+    menu.AppendSubmenu(.Some(tr("Edit")), places)
+    menu.AppendSubmenu(.Some(tr("View")), shown)
+    menu
+}
+
+fn addWeatherCommands(host sinty.AppHost) void {
+    discard host.AddCommand("add-place", fn() void { openSearch() })
+    discard host.AddCommand("use-location", fn() void { mainWindow().window.RunCommand("use-location") })
+    discard host.AddValueCommand("show-place", "s", fn(value sinty.Variant) void { mainWindow().selectPlace(value.Text()) })
+    discard host.AddCommand("refresh-snapshot", fn() void { refreshSnapshot() })
+    discard host.AddCommand("about-data", fn() void { showAboutData() })
+    discard host.AddCommand("settings", fn() void {
+        if !sinty.OpenAppSettings(weatherId()) { sit.Warning("", "Failed to open settings") }
+    })
+    discard host.AddCommand("quit", fn() void { sinty.QuitApplication() })
+    const native = host.Application.Native
+    native.SetAccelsForAction("app.add-place", ["<Control>n", "<Control>f"])
+    native.SetAccelsForAction("app.quit", ["<Control>q"])
+    native.SetAccelsForAction("app.settings", ["<Control>comma"])
+    native.SetAccelsForAction("win.refresh", ["<Control>r", "F5"])
+    native.SetAccelsForAction("win.previous-place", ["<Control>Page_Up"])
+    native.SetAccelsForAction("win.next-place", ["<Control>Page_Down"])
+    native.SetAccelsForAction("win.close", ["<Control>w"])
+}
+
+fn setupStyles() void {
+    const display = sit.DisplayGetDefault() else { return }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(weatherCss())
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 1)
+}
+
+struct weatherApp implements sinty.AppState<weatherApp> {
+    held bool
+
+    fn Startup(&self, host sinty.AppHost) void {
+        const settings = sinty.AppSettings(weatherId()) else { panic("the settings schema of Weather is not installed") }
+        weather.Edit(fn(&held weatherState) void capture(settings) { held.settings = .Some(settings.Share()) })
+        installIntents(host)
+        setupStyles()
+        host.Application.SetMenubar(weatherMenu())
+        addWeatherCommands(host)
+        for key in ["places", "selected", "units"] {
+            discard settings.OnChanged(key, fn(changed String) void {
+                discard changed
+                keepSnapshot()
+            })
+        }
+        const bus = host.Application.Bus() else { return }
+        exportForecast(bus)
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        var name = ""
+        if arguments.Contains("--use-location") { name = "use-location" }
+        if arguments.Contains("--add-place") { name = "add-place" }
+        if name == "" return sinty.CommandLineRequest(arguments, directory)
+        if currentWindow().IsSome() {
+            runPending(name)
+            return .None
+        }
+        weather.Edit(fn(&held weatherState) void capture($name) { held.pending = text.Copy(name) })
+        .Some(sinty.NewStartupRequest(.Activate, texts.NewList(), ""))
+    }
+
+    fn HasSearch(self) bool { true }
+
+    fn Search(&self, call sinty.SearchCall) void { answerSearch(call) }
+
+    fn Shutdown(&self) void { withdrawForecast() }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<weatherApp> {
+        if sinty.IsServiceRequest(request) return sinty.ServicePlan<weatherApp>("weather-1")
+        sinty.SingleTaskPlan<weatherApp>("weather-1", "window", .Shell,
+            fn(&state weatherApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                context.SetWindow(.Some(showWindow().window.Window))
+                .Ok
+            })
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void { discard showWindow() }
+
+    fn SaveModel(&self) sinty.Variant {
+        var empty = sinty.NewVariantBuilder("a{sv}")
+        empty.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        discard model
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String {
+        const shown = currentWindow() else { return "" }
+        if sameWidget(shown.window.Window.Id(), window.Id()) return "weather"
+        ""
+    }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard window
+        var kept = sinty.NewVariantBuilder("a{sv}")
+        match selectedPlace() {
+            Some(where): kept.AddEntry("place", placeVariant(where))
+            None: {}
+        }
+        kept.End()
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "weather" return .None
+        match currentWindow() {
+            Some(found): found.window.Window.Destroy()
+            None: {}
+        }
+        const made = newWeatherWindow(weatherHost())
+        adoptWindow(made)
+        made.restorePlace(data)
+        .Some(made.window.Window)
+    }
+}
+
+fn weatherCss() String {
+    ".weather-hero {\n" +
+    "    padding: 22px 20px 20px 20px;\n" +
+    "    border-radius: 22px;\n" +
+    "    color: white;\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero label {\n" +
+    "    color: white;\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero-place {\n" +
+    "    font-size: 22px;\n" +
+    "    font-weight: 700;\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero-sub {\n" +
+    "    opacity: 0.85;\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero-temp {\n" +
+    "    font-size: 76px;\n" +
+    "    font-weight: 300;\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero-icon {\n" +
+    "    color: white;\n" +
+    "    -sit-icon-shadow: 0 2px 8px alpha(black, 0.25);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero-condition {\n" +
+    "    font-size: 17px;\n" +
+    "    font-weight: 600;\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero.sky-clear {\n" +
+    "    background-image: linear-gradient(160deg, #3b8fe8, #6cc3f5);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero.sky-cloudy {\n" +
+    "    background-image: linear-gradient(160deg, #4a7fb8, #93b7d6);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero.sky-overcast {\n" +
+    "    background-image: linear-gradient(160deg, #5f6f82, #93a3b5);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero.sky-fog {\n" +
+    "    background-image: linear-gradient(160deg, #7b8794, #b3bcc6);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero.sky-rain {\n" +
+    "    background-image: linear-gradient(160deg, #3f5670, #6b87a3);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero.sky-snow {\n" +
+    "    background-image: linear-gradient(160deg, #7da6c9, #c4d8ea);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero.sky-storm {\n" +
+    "    background-image: linear-gradient(160deg, #2e2a4f, #5b4a7d);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero.sky-night {\n" +
+    "    background-image: linear-gradient(160deg, #0f1a3a, #2b3c6e);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hero.sky-night-cloudy {\n" +
+    "    background-image: linear-gradient(160deg, #1c2333, #3d4759);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-card {\n" +
+    "    padding: 16px;\n" +
+    "    border-radius: 18px;\n" +
+    "    background-color: alpha(@window_fg_color, 0.05);\n" +
+    "}\n" +
+    "\n" +
+    ".weather-tile {\n" +
+    "    min-height: 96px;\n" +
+    "}\n" +
+    "\n" +
+    ".weather-tile-value {\n" +
+    "    font-size: 26px;\n" +
+    "    font-weight: 600;\n" +
+    "}\n" +
+    "\n" +
+    ".weather-tile-small {\n" +
+    "    font-size: 15px;\n" +
+    "    font-weight: 600;\n" +
+    "}\n" +
+    "\n" +
+    ".weather-hourly {\n" +
+    "    margin-bottom: 4px;\n" +
+    "}\n"
+}
+
+fn sameWidget(first sit.WidgetId, second sit.WidgetId) bool {
+    first.Slot == second.Slot && first.Generation == second.Generation
+}

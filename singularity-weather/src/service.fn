@@ -1,0 +1,353 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.format
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+fn forecastAddress() String { "https://api.open-meteo.com/v1/forecast" }
+
+fn geocodingAddress() String { "https://geocoding-api.open-meteo.com/v1/search" }
+
+fn cacheDirectory() String { gio.XdgUserCacheDir() + "/singularity-weather" }
+
+fn cacheFile(where place, scale units) String {
+    cacheDirectory() + "/" + texts.Replace(where.id, ",", "_") + (if scale.isImperial() { "-i.json" } else { "-m.json" })
+}
+
+fn pointQuery(where place) String {
+    "?latitude=" + reals.Fixed(where.latitude, 4) + "&longitude=" + reals.Fixed(where.longitude, 4)
+}
+
+fn forecastUrl(where place, scale units) String {
+    const url = forecastAddress() + pointQuery(where) +
+        "&current=temperature_2m,apparent_temperature,relative_humidity_2m,is_day,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,precipitation" +
+        "&hourly=temperature_2m,precipitation_probability,weather_code,is_day,visibility,uv_index" +
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,daylight_duration,uv_index_max,precipitation_sum,precipitation_probability_max" +
+        "&timezone=auto&forecast_days=10&forecast_hours=48"
+    if scale.isImperial() return url + "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch"
+    url
+}
+
+/// Reads an address and gives its text, or what went wrong.
+fn fetchText(url String, $done fn($Result<String, String>) void) void {
+    var request = sinty.NewHttpCall("GET", url)
+    request.TimeoutSeconds = 20
+    request.SetHeader("User-Agent", "Singularity-Weather")
+    sinty.SendHttp($request, fn(result Result<sinty.HttpAnswer, String>) void capture($done) {
+        match result {
+            Ok(answer): {
+                if answer.Status == 429 {
+                    done(.Err(tr("Weather service busy. Try again in a minute.")))
+                    return
+                }
+                if !answer.Ok() {
+                    done(.Err(i18n.Fill1(texts.Replace(tr("Weather service error %u"), "%u", "%d"), number(answer.Status))))
+                    return
+                }
+                done(.Ok(answer.Text()))
+            }
+            Err(problem): done(.Err(text.Copy(problem)))
+        }
+    })
+}
+
+/// The last forecast kept on disk.
+fn cachedForecast(where place, scale units) Option<forecast> {
+    const kept = sinty.TryReadTextFile(cacheFile(where, scale)) else { return .None }
+    const found = parseForecast(kept) else { return .None }
+    .Some(found)
+}
+
+/// Adds the reading time to an answer of the service.
+fn stamped(answer String) String {
+    var at = text.ByteLen(answer)
+    while at > 0 {
+        at -= 1
+        if texts.ByteAt(answer, at) == 125 {
+            if at == 0 return text.Copy(answer)
+            return texts.Slice(answer, 0, at) + ",\"fetched_at\":" + format.I64(gio.GetRealTime() / 1000000) + "}"
+        }
+    }
+    text.Copy(answer)
+}
+
+fn keepAnswer(path String, answer String) void {
+    if !system.EnsureDirectory(cacheDirectory()) return
+    fs.WriteTextAtomic(path, answer, 16777216) else { return }
+}
+
+/// Reads the forecast of a place and keeps it for later.
+fn fetchForecast(where place, scale units, $done fn($Result<forecast, String>) void) void {
+    const path = cacheFile(where, scale)
+    fetchText(forecastUrl(where, scale), fn($result Result<String, String>) void capture($done, $path) {
+        match result {
+            Ok(answer): {
+                const kept = stamped(answer)
+                const found = parseForecast(kept) else problem {
+                    done(.Err(problem))
+                    return
+                }
+                keepAnswer(path, kept)
+                done(.Ok($found))
+            }
+            Err(problem): done(.Err($problem))
+        }
+    })
+}
+
+/// Reads only the weather now and the range of today.
+fn fetchCurrent(where place, scale units, $done fn($Result<forecast, String>) void) void {
+    var url = forecastAddress() + pointQuery(where) +
+        "&current=temperature_2m,is_day,weather_code&hourly=temperature_2m,weather_code&forecast_hours=1&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto&forecast_days=1"
+    if scale.isImperial() { url = url + "&temperature_unit=fahrenheit" }
+    fetchText(url, fn($result Result<String, String>) void capture($done) {
+        match result {
+            Ok(answer): done(parseForecast(answer))
+            Err(problem): done(.Err($problem))
+        }
+    })
+}
+
+fn searchLanguage() String {
+    var names = gio.LanguageNames()
+    const first = names.PopFront() else { return "en" }
+    if first == "" || first == "C" || first == "POSIX" return "en"
+    texts.Split(texts.Split(first, 95).At(0), 46).At(0)
+}
+
+/// Finds places by name or by typed coordinates.
+fn searchPlaces(query String, $done fn($Result<col.Vec<place>, String>) void) void {
+    match placeFromCoordinates(query) {
+        Some(found): {
+            var only = col.NewVec<place>()
+            only.Push($found)
+            done(.Ok($only))
+            return
+        }
+        None: {}
+    }
+    const url = geocodingAddress() + "?name=" + gio.UriEscapeString(texts.Trim(query), "", true) +
+        "&count=20&format=json&language=" + searchLanguage()
+    const wanted = text.Copy(query)
+    fetchText(url, fn($result Result<String, String>) void capture($done, $wanted) {
+        match result {
+            Ok(answer): {
+                const found = parsePlaces(answer) else problem {
+                    done(.Err(problem))
+                    return
+                }
+                done(.Ok(rankPlaces(found, wanted)))
+            }
+            Err(problem): done(.Err($problem))
+        }
+    })
+}
+
+fn folded(value String) String {
+    var plain = gio.Utf8Casefold(gio.Utf8NormalizeNfkd(value))
+    const marks [7]u64 = [769, 768, 776, 770, 771, 780, 807]
+    for code in marks {
+        const mark = texts.FromCode(code)
+        plain = texts.Replace(plain, mark, "")
+    }
+    texts.Trim(plain)
+}
+
+/// Puts exact names first, then the most populated places.
+fn rankPlaces(found col.Vec<place>, query String) col.Vec<place> {
+    const wanted = folded(query)
+    var ranked = col.CloneVec(found)
+    ranked.Sort(fn(left place, right place) i32 capture(wanted) {
+        const leftExact = text.Equal(folded(left.name), wanted)
+        const rightExact = text.Equal(folded(right.name), wanted)
+        if leftExact != rightExact return if leftExact { -1 } else { 1 }
+        if left.population > right.population return -1
+        if left.population < right.population return 1
+        0
+    })
+    ranked
+}
+
+/// Reads the answer of the search for places.
+fn parsePlaces(source String) Result<col.Vec<place>, String> {
+    var list = col.NewVec<place>()
+    const parsed = tree.Parse(source) else { return .Err(unexpected()) }
+    var root = match parsed {
+        Object(found): found
+        _: { return .Ok(list) }
+    }
+    const taken = json.TakeArray(&root, "results") else { return .Ok(list) }
+    var results = taken
+    while true {
+        const next = results.PopFront() else { break }
+        var entry = match next {
+            Object(found): found
+            _: { continue }
+        }
+        const name = json.TakeText(&entry, "name", "")
+        const latitude = entry.Take("latitude") else { continue }
+        if name == "" continue
+        var found = newPlace(name, json.TakeText(&entry, "admin1", ""), json.TakeText(&entry, "country", ""),
+            json.DoubleOf(latitude), member(&entry, "longitude", 0.0))
+        found.population = json.TakeInt(&entry, "population", 0)
+        list.Push($found)
+    }
+    .Ok(list)
+}
+
+fn geoClue() String { "org.freedesktop.GeoClue2" }
+
+/// One question to the location service.
+struct locating {
+    bus sinty.Bus
+    client String
+    subscription u32
+    deadline u32
+    done fn($Result<place, String>) void
+}
+
+@threadlocal
+var locator col.Map<locating> = col.NewMap<locating>()
+
+/// Asks the location service where the device is, once.
+fn locate($done fn($Result<place, String>) void) void {
+    const bus = sinty.SystemBusResult() else problem {
+        done(.Err(problem))
+        return
+    }
+    const shared = bus.Share()
+    bus.Call(geoClue(), "/org/freedesktop/GeoClue2/Manager", "org.freedesktop.GeoClue2.Manager", "GetClient",
+        sinty.VariantTuple0(), 10000, fn(reply Option<sinty.Variant>, problem String) void capture(var $done, $shared) {
+            var finish = replace done with fn($result Result<place, String>) void { discard result }
+            match reply {
+                Some(found): {
+                    var pending Option<locating> = .Some(locating {
+                        bus = shared.Share() client = found.At(0).Text() subscription = 0 deadline = 0 done = $finish
+                    })
+                    locator.Edit(fn(&held col.Map<locating>) void capture(&pending) {
+                        match replace pending with .None {
+                            Some(asked): held.Set("asked", $asked)
+                            None: {}
+                        }
+                    })
+                    prepareLocation()
+                }
+                None: finish(.Err(text.Copy(problem)))
+            }
+        })
+}
+
+fn locatorBus() Option<sinty.Bus> {
+    locator.With(fn(held col.Map<locating>) Option<sinty.Bus> {
+        var found Option<sinty.Bus> = .None
+        discard held.Visit("asked", fn(asked locating) void capture(&found) { found = .Some(asked.bus.Share()) })
+        found
+    })
+}
+
+fn locatorClient() String {
+    locator.With(fn(held col.Map<locating>) String {
+        var found = ""
+        discard held.Visit("asked", fn(asked locating) void capture(&found) { found = text.Copy(asked.client) })
+        found
+    })
+}
+
+fn finishLocation($result Result<place, String>) void {
+    const finished = locator.Edit(fn(&held col.Map<locating>) Option<locating> { held.Remove("asked") }) else {
+        discard result
+        return
+    }
+    var ending = finished
+    if ending.deadline != 0 { discard sit.RemoveSource(ending.deadline) }
+    if ending.subscription != 0 { ending.bus.Unsubscribe(ending.subscription) }
+    ending.bus.Call(geoClue(), ending.client, "org.freedesktop.GeoClue2.Client", "Stop", sinty.VariantTuple0(), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+    const done = replace ending.done with fn($result Result<place, String>) void { discard result }
+    done($result)
+}
+
+fn setLocationProperty(name String, value sinty.Variant, $next fn() void) void {
+    const bus = locatorBus() else { return }
+    bus.Call(geoClue(), locatorClient(), "org.freedesktop.DBus.Properties", "Set",
+        sinty.VariantTuple3(sinty.VariantText("org.freedesktop.GeoClue2.Client"), sinty.VariantText(name), sinty.VariantBoxed(value)),
+        5000, fn(reply Option<sinty.Variant>, problem String) void capture($next) {
+            if reply.IsNone() {
+                finishLocation(.Err(text.Copy(problem)))
+                return
+            }
+            next()
+        })
+}
+
+fn prepareLocation() void {
+    setLocationProperty("DesktopId", sinty.VariantText("dev.sinty.weather"), fn() void {
+        setLocationProperty("RequestedAccuracyLevel", sinty.VariantUint32(4), fn() void { startLocation() })
+    })
+}
+
+fn startLocation() void {
+    const bus = locatorBus() else { return }
+    const client = locatorClient()
+    const subscription = bus.Subscribe(geoClue(), "org.freedesktop.GeoClue2.Client", "LocationUpdated", client, "",
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            readLocation(parameters.At(1).Text())
+        })
+    const deadline = sit.AddTimeoutSeconds(sit.PriorityDefault(), 20, fn() bool {
+        locator.Edit(fn(&held col.Map<locating>) void {
+            discard held.Edit("asked", fn(&asked locating) void { asked.deadline = 0 })
+        })
+        finishLocation(.Err(tr("Location unavailable")))
+        false
+    })
+    locator.Edit(fn(&held col.Map<locating>) void capture(subscription, deadline) {
+        discard held.Edit("asked", fn(&asked locating) void capture(subscription, deadline) {
+            asked.subscription = subscription
+            asked.deadline = deadline
+        })
+    })
+    bus.Call(geoClue(), client, "org.freedesktop.GeoClue2.Client", "Start", sinty.VariantTuple0(), 10000,
+        fn(reply Option<sinty.Variant>, problem String) void { if reply.IsNone() { finishLocation(.Err(text.Copy(problem))) } })
+}
+
+fn readLocation(path String) void {
+    const bus = locatorBus() else { return }
+    bus.Call(geoClue(), path, "org.freedesktop.DBus.Properties", "GetAll",
+        sinty.VariantTuple1(sinty.VariantText("org.freedesktop.GeoClue2.Location")), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            match reply {
+                Some(found): {
+                    const properties = found.At(0)
+                    const latitude = coordinateOf(properties, "Latitude") else {
+                        finishLocation(.Err(tr("Location unavailable")))
+                        return
+                    }
+                    const longitude = coordinateOf(properties, "Longitude") else {
+                        finishLocation(.Err(tr("Location unavailable")))
+                        return
+                    }
+                    finishLocation(.Ok(newPlace(tr("Current Location"), "", "", latitude, longitude)))
+                }
+                None: finishLocation(.Err(text.Copy(problem)))
+            }
+        })
+}
+
+fn coordinateOf(properties sinty.Variant, name String) Option<f64> {
+    const value = properties.Lookup(name) else { return .None }
+    .Some(value.Double())
+}

@@ -1,0 +1,160 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.fs
+import std.text
+
+fn snapshotPath() String { cacheDirectory() + "/snapshot.json" }
+
+/// The places kept in the settings.
+fn savedPlaces(settings gio.Settings) col.Vec<place> {
+    var list = col.NewVec<place>()
+    const kept = sinty.SettingsValue(settings, "places") else { return list }
+    var index = 0
+    while index < kept.Len() {
+        const entry = kept.At(index)
+        list.Push(newPlace(entry.At(0).Text(), entry.At(1).Text(), entry.At(2).Text(), entry.At(3).Double(), entry.At(4).Double()))
+        index += 1
+    }
+    list
+}
+
+/// A place as the settings and a move to another device keep it.
+fn placeVariant(where place) sinty.Variant {
+    var entry = sinty.NewVariantBuilder("(sssdd)")
+    entry.Add(sinty.VariantText(where.name))
+    entry.Add(sinty.VariantText(where.region))
+    entry.Add(sinty.VariantText(where.country))
+    entry.Add(sinty.VariantDouble(where.latitude))
+    entry.Add(sinty.VariantDouble(where.longitude))
+    entry.End()
+}
+
+fn storePlaces(settings gio.Settings, list col.Vec<place>, selected String) void {
+    var builder = sinty.NewVariantBuilder("a(sssdd)")
+    list.Each(fn(index i32, where place) void capture(&builder) {
+        discard index
+        builder.Add(placeVariant(where))
+    })
+    discard sinty.SafeSetValue(settings, "places", builder.End())
+    discard settings.SetString("selected", selected)
+}
+
+fn placeIndex(list col.Vec<place>, id String) i32 {
+    var at = -1
+    list.Each(fn(index i32, where place) void capture(id, &at) { if at < 0 && text.Equal(where.id, id) { at = index } })
+    at
+}
+
+fn firstPlaceId(list col.Vec<place>) String {
+    if list.Len() == 0 return ""
+    const first = col.At(list, 0)
+    text.Copy(first.id)
+}
+
+/// Writes what the overview widget reads: the places and their last forecasts.
+fn writeSnapshot(settings gio.Settings) void {
+    const scale = unitsOf(settings.GetString("units"))
+    const list = savedPlaces(settings)
+    var selected = settings.GetString("selected")
+    if placeIndex(list, selected) < 0 { selected = firstPlaceId(list) }
+
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    out.SetMemberName("version")
+    out.AddIntValue(1)
+    out.SetMemberName("units")
+    out.AddStringValue(scale.temperatureSymbol())
+    out.SetMemberName("selected")
+    out.AddStringValue(selected)
+    out.SetMemberName("written_at")
+    out.AddIntValue(gio.GetRealTime() / 1000000)
+    out.SetMemberName("places")
+    out.BeginArray()
+    list.Each(fn(index i32, where place) void capture(&out, scale) {
+        discard index
+        out.BeginObject()
+        out.SetMemberName("id")
+        out.AddStringValue(where.id)
+        out.SetMemberName("name")
+        out.AddStringValue(where.name)
+        out.SetMemberName("subtitle")
+        out.AddStringValue(where.subtitle())
+        match cachedForecast(where, scale) {
+            Some(found): snapshotForecast(&out, found)
+            None: {}
+        }
+        out.EndObject()
+    })
+    out.EndArray()
+    out.EndObject()
+
+    if !system.EnsureDirectory(cacheDirectory()) {
+        sit.Warning("", "Weather: cannot write the snapshot: " + cacheDirectory() + " cannot be created")
+        return
+    }
+    fs.WriteTextAtomic(snapshotPath(), out.Text(), 67108864) else {
+        sit.Warning("", "Weather: cannot write the snapshot: " + snapshotPath() + " cannot be written")
+        return
+    }
+}
+
+fn snapshotForecast(&out json.Writer, found forecast) void {
+    const now = found.shownNow()
+    out.SetMemberName("fetched_at")
+    out.AddIntValue(found.fetchedAt)
+    out.SetMemberName("temperature")
+    out.AddStringValue(temperatureText(found.temperature))
+    out.SetMemberName("condition")
+    out.AddStringValue(now.label)
+    out.SetMemberName("icon")
+    out.AddStringValue(now.icon)
+    match found.today() {
+        Some(today): {
+            out.SetMemberName("high")
+            out.AddStringValue(temperatureText(today.high))
+            out.SetMemberName("low")
+            out.AddStringValue(temperatureText(today.low))
+        }
+        None: {}
+    }
+    out.SetMemberName("hours")
+    out.BeginArray()
+    found.hours.Each(fn(index i32, hour hourForecast) void capture(&out) {
+        discard index
+        out.BeginObject()
+        out.SetMemberName("t")
+        out.AddIntValue(hour.time.ToUnix())
+        out.SetMemberName("label")
+        out.AddStringValue(hourText(hour.time))
+        out.SetMemberName("icon")
+        out.AddStringValue(describeCondition(hour.code, hour.day).icon)
+        out.SetMemberName("temperature")
+        out.AddStringValue(temperatureText(hour.temperature))
+        out.EndObject()
+    })
+    out.EndArray()
+    out.SetMemberName("days")
+    out.BeginArray()
+    found.days.Each(fn(index i32, day dayForecast) void capture(&out) {
+        discard index
+        out.BeginObject()
+        out.SetMemberName("t")
+        out.AddIntValue(day.date.ToUnix())
+        out.SetMemberName("label")
+        out.AddStringValue(formatted(day.date, "%a"))
+        out.SetMemberName("icon")
+        out.AddStringValue(describeCondition(day.code, true).icon)
+        out.SetMemberName("high")
+        out.AddStringValue(temperatureText(day.high))
+        out.SetMemberName("low")
+        out.AddStringValue(temperatureText(day.low))
+        out.EndObject()
+    })
+    out.EndArray()
+}

@@ -1,0 +1,12 @@
+package main
+
+import sinty
+import sinty.i18n as i18n
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-weather", i18n.ProgramLocaleDirectory())
+    sinty.RunApp<weatherApp>(weatherId(), "singularity-weather", tr("Weather"), true, args, fn(host sinty.AppHost) weatherApp {
+        keepHost(host)
+        weatherApp { held = true }
+    })
+}

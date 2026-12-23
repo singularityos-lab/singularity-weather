@@ -1,0 +1,546 @@
+package main
+
+import reals
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sit.gio as gio
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+enum units {
+    Metric
+    Imperial
+}
+
+methods units {
+    fn isImperial(self) bool {
+        match self {
+            Imperial: true
+            Metric: false
+        }
+    }
+
+    fn temperatureSymbol(self) String { if self.isImperial() { "°F" } else { "°C" } }
+
+    fn speedSymbol(self) String { if self.isImperial() { "mph" } else { "km/h" } }
+
+    fn precipitationSymbol(self) String { if self.isImperial() { "in" } else { "mm" } }
+}
+
+fn unitsOf(value String) units {
+    if value == "imperial" return .Imperial
+    if value == "metric" return .Metric
+    for name in ["LC_MEASUREMENT", "LC_ALL", "LANG"] {
+        const locale = gio.Getenv(name)
+        if locale == "" continue
+        for region in ["_US", "_LR", "_MM"] {
+            if text.Contains(locale, region) return .Imperial
+        }
+        return .Metric
+    }
+    .Metric
+}
+
+fn tr(message String) String { i18n.TrIn("singularity-weather", message) }
+
+fn number(value i32) String { format.I64(i64.From(value)) }
+
+/// A point of the world with a forecast.
+struct place implements col.Cloner<place> {
+    id String
+    name String
+    region String
+    country String
+    latitude f64
+    longitude f64
+    population i64
+
+    fn Clone(self) place {
+        place {
+            id = text.Copy(self.id) name = text.Copy(self.name) region = text.Copy(self.region)
+            country = text.Copy(self.country) latitude = self.latitude longitude = self.longitude
+            population = self.population
+        }
+    }
+
+    fn subtitle(self) String {
+        if self.region != "" && self.country != "" && self.region != self.name return self.region + ", " + self.country
+        if self.country != "" return text.Copy(self.country)
+        text.Copy(self.region)
+    }
+
+    fn coordinates(self) String {
+        const north = if self.latitude >= 0.0 { "N" } else { "S" }
+        const east = if self.longitude >= 0.0 { "E" } else { "W" }
+        i18n.FormatFixed(reals.Abs(self.latitude), 2) + "°" + north + ", " +
+            i18n.FormatFixed(reals.Abs(self.longitude), 2) + "°" + east
+    }
+}
+
+fn newPlace(name String, region String, country String, latitude f64, longitude f64) place {
+    place {
+        id = reals.Fixed(latitude, 4) + "," + reals.Fixed(longitude, 4)
+        name = text.Copy(name) region = text.Copy(region) country = text.Copy(country)
+        latitude = latitude longitude = longitude population = 0
+    }
+}
+
+/// Reads one coordinate of a text: a sign, up to a count of digits and decimals after a point or a comma.
+struct coordinateReader {
+    source String
+    at u64
+
+    fn code(self) u64 {
+        if self.at >= text.ByteLen(self.source) return 0
+        texts.ByteAt(self.source, self.at)
+    }
+
+    fn skip(&self) void { while texts.Blank(self.code()) { self.at += 1 } }
+
+    fn number(&self, digits u64) Option<f64> {
+        var shown = ""
+        if self.code() == 45 {
+            shown = "-"
+            self.at += 1
+        }
+        var start u64 = self.at
+        while texts.IsDigit(self.code()) && self.at - start < digits { self.at += 1 }
+        if self.at == start return .None
+        shown = shown + texts.Slice(self.source, start, self.at)
+        const mark = self.code()
+        if mark == 44 || mark == 46 {
+            const back u64 = self.at
+            self.at += 1
+            start = self.at
+            while texts.IsDigit(self.code()) { self.at += 1 }
+            if self.at > start {
+                shown = shown + "." + texts.Slice(self.source, start, self.at)
+            } else {
+                self.at = back
+            }
+        }
+        .Some(realOf(shown))
+    }
+}
+
+fn realOf(value String) f64 { reals.Scan(value).Value }
+
+/// Reads a typed pair of coordinates, such as 45.46, 9.19.
+fn placeFromCoordinates(typed String) Option<place> {
+    var reader = coordinateReader { source = text.Copy(typed) at = 0 }
+    reader.skip()
+    const latitude = reader.number(2) else { return .None }
+    var separated = texts.Blank(reader.code())
+    reader.skip()
+    if reader.code() == 44 || reader.code() == 59 {
+        separated = true
+        reader.at += 1
+        reader.skip()
+    }
+    if !separated return .None
+    const longitude = reader.number(3) else { return .None }
+    reader.skip()
+    if reader.at != text.ByteLen(typed) return .None
+    if latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0 return .None
+    .Some(newPlace(tr("Custom Location"), "", "", latitude, longitude))
+}
+
+/// How a weather code is shown.
+struct condition {
+    label String
+    icon String
+    sky String
+}
+
+fn shownCondition(label String, icon String, sky String) condition {
+    condition { label = text.Copy(label) icon = text.Copy(icon) sky = text.Copy(sky) }
+}
+
+fn describeCondition(code i32, day bool) condition {
+    const clouds = if day { "weather-few-clouds" } else { "weather-few-clouds-night" }
+    const scattered = "weather-showers-scattered"
+    const showers = "weather-showers"
+    const snow = "weather-snow"
+    const rainy = if day { "rain" } else { "night-cloudy" }
+    const snowy = if day { "snow" } else { "night-cloudy" }
+    if code == 0 && day return shownCondition(tr("Clear Sky"), "weather-clear", "clear")
+    if code == 0 return shownCondition(tr("Clear Night"), "weather-clear-night", "night")
+    if code == 1 return shownCondition(tr("Mainly Clear"), clouds, if day { "clear" } else { "night" })
+    if code == 2 return shownCondition(tr("Partly Cloudy"), clouds, if day { "cloudy" } else { "night" })
+    if code == 3 return shownCondition(tr("Overcast"), "weather-overcast", if day { "overcast" } else { "night-cloudy" })
+    if code == 45 || code == 48 return shownCondition(tr("Fog"), "weather-fog", if day { "fog" } else { "night-cloudy" })
+    if code == 51 || code == 53 || code == 55 return shownCondition(tr("Drizzle"), scattered, rainy)
+    if code == 56 || code == 57 return shownCondition(tr("Freezing Drizzle"), scattered, rainy)
+    if code == 61 return shownCondition(tr("Light Rain"), scattered, rainy)
+    if code == 63 return shownCondition(tr("Rain"), showers, rainy)
+    if code == 65 return shownCondition(tr("Heavy Rain"), showers, rainy)
+    if code == 66 || code == 67 return shownCondition(tr("Freezing Rain"), showers, rainy)
+    if code == 71 return shownCondition(tr("Light Snow"), snow, snowy)
+    if code == 73 return shownCondition(tr("Snow"), snow, snowy)
+    if code == 75 return shownCondition(tr("Heavy Snow"), snow, snowy)
+    if code == 77 return shownCondition(tr("Snow Grains"), snow, snowy)
+    if code == 80 return shownCondition(tr("Light Showers"), scattered, rainy)
+    if code == 81 return shownCondition(tr("Showers"), showers, rainy)
+    if code == 82 return shownCondition(tr("Violent Showers"), showers, if day { "storm" } else { "night-cloudy" })
+    if code == 85 || code == 86 return shownCondition(tr("Snow Showers"), snow, snowy)
+    if code == 95 return shownCondition(tr("Thunderstorm"), "weather-storm", "storm")
+    if code == 96 || code == 99 return shownCondition(tr("Thunderstorm with Hail"), "weather-storm", "storm")
+    shownCondition(tr("Unknown"), "weather-severe-alert", if day { "overcast" } else { "night" })
+}
+
+fn remainder(value f64, by f64) f64 { value - by * reals.Truncated(value / by) }
+
+fn compassName(degrees f64) String {
+    const turned = remainder(remainder(degrees, 360.0) + 360.0, 360.0) / 45.0
+    const index = reals.Whole(reals.Rounded(turned)) % 8
+    if index == 0 return tr("N")
+    if index == 1 return tr("NE")
+    if index == 2 return tr("E")
+    if index == 3 return tr("SE")
+    if index == 4 return tr("S")
+    if index == 5 return tr("SW")
+    if index == 6 return tr("W")
+    tr("NW")
+}
+
+fn uvLevel(uv f64) String {
+    if uv < 3.0 return tr("Low")
+    if uv < 6.0 return tr("Moderate")
+    if uv < 8.0 return tr("High")
+    if uv < 11.0 return tr("Very High")
+    tr("Extreme")
+}
+
+struct hourForecast implements col.Cloner<hourForecast> {
+    time gio.DateTime
+    temperature f64
+    chance i32
+    code i32
+    day bool
+
+    fn Clone(self) hourForecast {
+        hourForecast {
+            time = self.time.Clone() temperature = self.temperature chance = self.chance
+            code = self.code day = self.day
+        }
+    }
+}
+
+struct dayForecast implements col.Cloner<dayForecast> {
+    date gio.DateTime
+    code i32
+    high f64
+    low f64
+    sunrise Option<gio.DateTime>
+    sunset Option<gio.DateTime>
+    daylight f64
+    uvPeak f64
+    precipitation f64
+    chance i32
+
+    fn Clone(self) dayForecast {
+        dayForecast {
+            date = self.date.Clone() code = self.code high = self.high low = self.low
+            sunrise = copyMoment(self.sunrise) sunset = copyMoment(self.sunset) daylight = self.daylight
+            uvPeak = self.uvPeak precipitation = self.precipitation chance = self.chance
+        }
+    }
+}
+
+fn copyMoment(moment Option<gio.DateTime>) Option<gio.DateTime> {
+    match moment {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// The weather of a place: now, by hour and by day.
+struct forecast implements col.Cloner<forecast> {
+    timezone String
+    now gio.DateTime
+    temperature f64
+    feelsLike f64
+    humidity i32
+    day bool
+    code i32
+    windSpeed f64
+    windGusts f64
+    windDirection f64
+    pressure f64
+    precipitation f64
+    visibility f64
+    uv f64
+    hours col.Vec<hourForecast>
+    days col.Vec<dayForecast>
+    fetchedAt i64
+
+    fn Clone(self) forecast {
+        forecast {
+            timezone = text.Copy(self.timezone) now = self.now.Clone() temperature = self.temperature
+            feelsLike = self.feelsLike humidity = self.humidity day = self.day code = self.code
+            windSpeed = self.windSpeed windGusts = self.windGusts windDirection = self.windDirection
+            pressure = self.pressure precipitation = self.precipitation visibility = self.visibility
+            uv = self.uv hours = col.CloneVec(self.hours) days = col.CloneVec(self.days) fetchedAt = self.fetchedAt
+        }
+    }
+
+    fn today(self) Option<dayForecast> {
+        if self.days.Len() == 0 return .None
+        .Some(col.At(self.days, 0))
+    }
+
+    fn shownNow(self) condition { describeCondition(self.code, self.day) }
+}
+
+fn parseMoment(zone gio.TimeZone, value String) Option<gio.DateTime> {
+    if value == "" return .None
+    const whole = if text.ByteLen(value) == 10 { value + "T00:00:00" } else { value + ":00" }
+    gio.NewDateTimeFromIso8601(whole, .Some(zone.Clone()))
+}
+
+/// The numbers of a series; missing ones stay unset.
+fn series(&object tree.Object, key String) col.Vec<Option<f64>> {
+    var values = col.NewVec<Option<f64>>()
+    const taken = json.TakeArray(&object, key) else { return values }
+    var list = taken
+    while true {
+        const value = list.PopFront() else { break }
+        if emptyValue(value) {
+            values.Push(.None)
+            continue
+        }
+        values.Push(.Some(json.DoubleOf(value)))
+    }
+    values
+}
+
+/// The texts of a series; missing ones are empty.
+fn textSeries(&object tree.Object, key String) texts.List {
+    var values = texts.NewList()
+    const taken = json.TakeArray(&object, key) else { return values }
+    var list = taken
+    while true {
+        const value = list.PopFront() else { break }
+        const shown = json.TextOf(value) else { "" }
+        values.Append($shown)
+    }
+    values
+}
+
+fn valueAt(values col.Vec<Option<f64>>, index i32, fallback f64) f64 {
+    if index >= values.Len() return fallback
+    var found = fallback
+    values.Visit(index, fn(value Option<f64>) void capture(&found) {
+        match value {
+            Some(known): { found = known }
+            None: {}
+        }
+    })
+    found
+}
+
+fn textAt(values texts.List, index i32) String {
+    if index >= values.Len() return ""
+    values.At(index)
+}
+
+fn member(&object tree.Object, key String, fallback f64) f64 {
+    const value = object.Take(key) else { return fallback }
+    if emptyValue(value) return fallback
+    json.DoubleOf(value)
+}
+
+fn emptyValue(value tree.Value) bool {
+    match value {
+        Null: true
+        _: false
+    }
+}
+
+fn whole(value f64) i32 {
+    const small = i32.From(reals.Whole(value)) else { 0 }
+    small
+}
+
+fn unexpected() String { "Unexpected answer from the weather service" }
+
+fn forecastZone(name String, offset i32) gio.TimeZone {
+    if name != "" && name != "GMT" {
+        match gio.NewTimeZoneIdentifier(.Some(text.Copy(name))) {
+            Some(zone): { return zone }
+            None: {}
+        }
+    }
+    gio.NewTimeZoneOffset(offset)
+}
+
+/// Reads an answer of the weather service.
+fn parseForecast(source String) Result<forecast, String> {
+    const parsed = tree.Parse(source) else { return .Err(unexpected()) }
+    var root = match parsed {
+        Object(found): found
+        _: { return .Err(unexpected()) }
+    }
+    if json.TakeBool(&root, "error", false) return .Err(json.TakeText(&root, "reason", "Weather service error"))
+    const offset = i32.From(json.TakeInt(&root, "utc_offset_seconds", 0)) else { 0 }
+    const timezone = json.TakeText(&root, "timezone", "")
+    const zone = forecastZone(timezone, offset)
+    const fetched = json.TakeInt(&root, "fetched_at", gio.GetRealTime() / 1000000)
+
+    const currentTaken = json.TakeObject(&root, "current") else { return .Err(unexpected()) }
+    const hourlyTaken = json.TakeObject(&root, "hourly") else { return .Err(unexpected()) }
+    const dailyTaken = json.TakeObject(&root, "daily") else { return .Err(unexpected()) }
+    var current = currentTaken
+    var hourly = hourlyTaken
+    var daily = dailyTaken
+
+    const now = match parseMoment(zone, json.TakeText(&current, "time", "")) {
+        Some(found): found
+        None: momentNow(zone)
+    }
+    const temperature = member(&current, "temperature_2m", 0.0)
+    var result = forecast {
+        timezone = timezone
+        now = now.Clone()
+        temperature = temperature
+        feelsLike = member(&current, "apparent_temperature", temperature)
+        humidity = whole(member(&current, "relative_humidity_2m", 0.0))
+        day = member(&current, "is_day", 1.0) != 0.0
+        code = whole(member(&current, "weather_code", 0.0))
+        windSpeed = member(&current, "wind_speed_10m", 0.0)
+        windGusts = member(&current, "wind_gusts_10m", 0.0)
+        windDirection = member(&current, "wind_direction_10m", 0.0)
+        pressure = member(&current, "pressure_msl", 0.0)
+        precipitation = member(&current, "precipitation", 0.0)
+        visibility = -1.0
+        uv = -1.0
+        hours = col.NewVec<hourForecast>()
+        days = col.NewVec<dayForecast>()
+        fetchedAt = fetched
+    }
+    readHours(&result, &hourly, zone)
+    readDays(&result, &daily, zone)
+    if result.uv < 0.0 {
+        match result.today() {
+            Some(today): { result.uv = today.uvPeak }
+            None: {}
+        }
+    }
+    .Ok(result)
+}
+
+fn momentNow(zone gio.TimeZone) gio.DateTime {
+    const now = gio.NewDateTimeNow(zone.Clone()) else { panic("the clock cannot be read") }
+    now
+}
+
+fn readHours(&result forecast, &hourly tree.Object, zone gio.TimeZone) void {
+    const times = textSeries(&hourly, "time")
+    const temperatures = series(&hourly, "temperature_2m")
+    const chances = series(&hourly, "precipitation_probability")
+    const codes = series(&hourly, "weather_code")
+    const daylight = series(&hourly, "is_day")
+    const visibility = series(&hourly, "visibility")
+    const uv = series(&hourly, "uv_index")
+    const now = result.now.Clone()
+    const start = gio.NewDateTime(zone.Clone(), now.GetYear(), now.GetMonth(), now.GetDayOfMonth(), now.GetHour(), 0, 0.0) else {
+        return
+    }
+    var index = -1
+    while index + 1 < times.Len() {
+        index += 1
+        const time = parseMoment(zone, times.At(index)) else { continue }
+        const order = time.Compare(start)
+        if order == 0 {
+            result.visibility = valueAt(visibility, index, -1.0)
+            result.uv = valueAt(uv, index, -1.0)
+        }
+        if order < 0 continue
+        result.hours.Push(hourForecast {
+            time = time
+            temperature = valueAt(temperatures, index, 0.0)
+            chance = whole(valueAt(chances, index, 0.0))
+            code = whole(valueAt(codes, index, 0.0))
+            day = valueAt(daylight, index, 1.0) != 0.0
+        })
+    }
+}
+
+fn readDays(&result forecast, &daily tree.Object, zone gio.TimeZone) void {
+    const dates = textSeries(&daily, "time")
+    const codes = series(&daily, "weather_code")
+    const highs = series(&daily, "temperature_2m_max")
+    const lows = series(&daily, "temperature_2m_min")
+    const sunrises = textSeries(&daily, "sunrise")
+    const sunsets = textSeries(&daily, "sunset")
+    const daylight = series(&daily, "daylight_duration")
+    const uv = series(&daily, "uv_index_max")
+    const sums = series(&daily, "precipitation_sum")
+    const chances = series(&daily, "precipitation_probability_max")
+    var index = -1
+    while index + 1 < dates.Len() {
+        index += 1
+        const date = parseMoment(zone, dates.At(index)) else { continue }
+        result.days.Push(dayForecast {
+            date = date
+            code = whole(valueAt(codes, index, 0.0))
+            high = valueAt(highs, index, 0.0)
+            low = valueAt(lows, index, 0.0)
+            sunrise = parseMoment(zone, textAt(sunrises, index))
+            sunset = parseMoment(zone, textAt(sunsets, index))
+            daylight = valueAt(daylight, index, 0.0)
+            uvPeak = valueAt(uv, index, 0.0)
+            precipitation = valueAt(sums, index, 0.0)
+            chance = whole(valueAt(chances, index, 0.0))
+        })
+    }
+}
+
+/// How far the sun is between rising and setting: -1 before, 2 after.
+fn sunProgress(now gio.DateTime, sunrise Option<gio.DateTime>, sunset Option<gio.DateTime>) f64 {
+    var rise i64 = 0
+    var fall i64 = 0
+    match sunrise {
+        Some(found): { rise = found.ToUnixUsec() }
+        None: { return -1.0 }
+    }
+    match sunset {
+        Some(found): { fall = found.ToUnixUsec() }
+        None: { return -1.0 }
+    }
+    const total = fall - rise
+    const elapsed = now.ToUnixUsec() - rise
+    if total <= 0 || elapsed < 0 return -1.0
+    if elapsed > total return 2.0
+    reals.Of(elapsed) / reals.Of(total)
+}
+
+fn rounded(value f64) i32 { whole(reals.Rounded(value)) }
+
+fn temperatureText(value f64) String { number(rounded(value)) + "°" }
+
+fn durationText(seconds f64) String {
+    const minutes = rounded(seconds / 60.0)
+    const rest = if minutes % 60 < 10 { "0" + number(minutes % 60) } else { number(minutes % 60) }
+    i18n.Fill2(texts.Replace(tr("%dh %02dm"), "%02d", "%d"), number(minutes / 60), rest)
+}
+
+fn formatted(when gio.DateTime, pattern String) String {
+    const shown = when.Format(pattern) else { return "" }
+    shown
+}
+
+fn hourText(time gio.DateTime) String { formatted(time, "%H:%M") }
+
+fn weekdayText(date gio.DateTime, today gio.DateTime) String {
+    const start = gio.NewDateTime(date.GetTimezone(), today.GetYear(), today.GetMonth(), today.GetDayOfMonth(), 0, 0, 0.0) else {
+        return formatted(date, "%A")
+    }
+    const days = rounded(reals.Of(date.Difference(start)) / 86400000000.0)
+    if days == 0 return tr("Today")
+    if days == 1 return tr("Tomorrow")
+    formatted(date, "%A")
+}
