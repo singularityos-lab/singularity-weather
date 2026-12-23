@@ -27,9 +27,10 @@ fn NewForecastProvider() sinty.OverviewWidgetProvider {
 }
 
 fn chosenPlace(config Option<sinty.Variant>) String {
-    const value = config else { return "" }
-    if !value.Is("s") return ""
-    value.Text()
+    match config {
+        Some(value): if value.Is("s") { value.Text() } else { "" }
+        None: ""
+    }
 }
 
 fn newChoice(id String, label String) sinty.SelectionItem {
@@ -55,8 +56,8 @@ fn configureInstance(instance String) void {
     })
     const group = sinty.NewPreferencesGroup(tr("Weather"))
     const row = sinty.NewDetailedSelectionRow(tr("Place"), options, place)
-    group.AddRow(row)
-    box.Append(group)
+    group.AddRow(row.AsWidget())
+    box.Append(group.Root)
 
     const buttons = sit.NewBox(.Horizontal, 8)
     buttons.SetHalign(.End)
@@ -222,7 +223,11 @@ fn daysRow(place savedPlace) Option<sit.Box> {
 methods forecastCard {
     fn placeId(self) String {
         const key = sinty.WidgetKey(self.box)
-        cardPlaces.With(fn(all col.Map<String>) String capture(key) { col.TextAt(all, key) })
+        var found = ""
+        cardPlaces.With(fn(all col.Map<String>) void capture(key, &found) {
+            discard all.Visit(key, fn(place String) void capture(&found) { found = text.Copy(place) })
+        })
+        found
     }
 
     fn open(self) void {

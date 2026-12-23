@@ -122,16 +122,28 @@ fn readMoments(&object tree.Object, key String) col.Vec<moment> {
     list
 }
 
+fn textMember(&object tree.Object, key String) Option<String> {
+    const value = object.Take(key) else { return .None }
+    json.TextOf(value)
+}
+
+fn textOf(value Option<String>) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: ""
+    }
+}
+
 fn readPlace($node tree.Value) Option<savedPlace> {
     match node {
         Object(fields): {
             var object = $fields
-            const known = object.Has("temperature")
-            const ranged = object.Has("high")
+            const temperature = textMember(&object, "temperature")
+            const high = textMember(&object, "high")
             .Some(savedPlace {
                 id = json.TakeText(&object, "id", "") name = json.TakeText(&object, "name", "") fetched = json.TakeInt(&object, "fetched_at", 0)
-                known = known icon = json.TakeText(&object, "icon", "weather-few-clouds") temperature = json.TakeText(&object, "temperature", "")
-                condition = json.TakeText(&object, "condition", "") ranged = ranged high = json.TakeText(&object, "high", "")
+                known = temperature.IsSome() icon = json.TakeText(&object, "icon", "weather-few-clouds") temperature = textOf(temperature)
+                condition = json.TakeText(&object, "condition", "") ranged = high.IsSome() high = textOf(high)
                 low = json.TakeText(&object, "low", "") hours = readMoments(&object, "hours") days = readMoments(&object, "days")
             })
         }
@@ -140,10 +152,13 @@ fn readPlace($node tree.Value) Option<savedPlace> {
 }
 
 fn keepSnapshot(loaded bool, selected String, $places col.Vec<savedPlace>) void {
-    snapshot.Edit(fn(&held snapshotState) void capture(loaded, selected, $places) {
+    var taken Option<col.Vec<savedPlace>> = .Some($places)
+    snapshot.Edit(fn(&held snapshotState) void capture(loaded, selected, &taken) {
         held.loaded = loaded
         held.selected = text.Copy(selected)
-        held.places = places
+        const fresh = replace taken with .None
+        const list = fresh else { return }
+        held.places = list
     })
 }
 
