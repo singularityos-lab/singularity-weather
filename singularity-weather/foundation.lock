@@ -16,6 +16,8 @@ package sinty.iride 0.1.0 sha256:7aba9b49f49afe30cc9bd9a90ac1a45025cb9e1d145fc31
 package sinty.iride.native 0.1.0 sha256:0e31e722639b18e6440a7de27a08fb1cd1ec88b3b88a131d65fdf62bf191543c registry foundation
 package sinty.json 0.1.4 sha256:72c84bfb81a2cfba6cd2f069fd92175659d794d2c9907fa65f4947e1781dd249 path ../../libsinty-own/repo/json
 package sinty.numeric 0.1.4 sha256:ed05d3bb624d2f0122d531e7b2a6ad8c566f87c14c1cf61c5f579fc40b68a64c path ../../libsinty-own/repo/numeric
+package sinty.qr 0.1.2 sha256:7ccfeb79f88b4200295817d6cdab83ef7da649728721fde84254cdb20a2028b0 path ../../libsinty-own/repo/qr
+package sinty.services 0.1.23 sha256:3f4d3535feb31a965d5cc5e3663a2bc296030d1c04cc523246d8ff7db5977b2a path ../../libsinty-own/repo/services
 package sinty.style 0.1.2 sha256:077093773d82de489ea2cb465d8277e1937a04993d8b4506bf6fab55713f4a47 registry foundation
 package sinty.system 0.1.15 sha256:6e4e528a196bd8a417a837fd0a235f8861398dd9dde0a2746941a01095b9f2ba path ../../libsinty-own/repo/system
 package sinty.xml 0.1.0 sha256:d0f9396364064fc0234881616fb96ac1cb64d80691277eb2596c3097f0dc7268 path ../../libsinty-own/repo/xml
@@ -44,6 +46,7 @@ edge singularity.weather sinty.collections
 edge singularity.weather sinty.i18n
 edge singularity.weather sinty.json
 edge singularity.weather sinty.numeric
+edge singularity.weather sinty.services
 edge singularity.weather sinty.system
 edge singularity.weather sit
 edge singularity.weather sit.gio
@@ -67,6 +70,27 @@ edge sinty texts
 edge sinty.i18n texts
 edge sinty.json sinty.collections
 edge sinty.numeric reals
+edge sinty.qr sinty.i18n
+edge sinty.qr sinty.numeric
+edge sinty.qr sit
+edge sinty.qr sit.gio
+edge sinty.qr texts
+edge sinty.services download
+edge sinty.services gvariant
+edge sinty.services keyfile
+edge sinty.services linux
+edge sinty.services reals
+edge sinty.services sinty
+edge sinty.services sinty.collections
+edge sinty.services sinty.i18n
+edge sinty.services sinty.json
+edge sinty.services sinty.qr
+edge sinty.services sinty.system
+edge sinty.services sinty.xml
+edge sinty.services sit
+edge sinty.services sit.gio
+edge sinty.services texts
+edge sinty.services xdg
 edge sinty.system keyfile
 edge sinty.system reals
 edge sinty.system sinty.collections

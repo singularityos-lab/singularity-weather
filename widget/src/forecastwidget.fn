@@ -1,0 +1,324 @@
+package weatherwidget
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.text
+
+/// Creates the provider of the forecast widget.
+fn NewForecastProvider() sinty.OverviewWidgetProvider {
+    var sizes = col.NewVec<sinty.WidgetSize>()
+    sizes.Push(sinty.NewWidgetSize(1, 1))
+    sizes.Push(sinty.NewWidgetSize(2, 1))
+    sizes.Push(sinty.NewWidgetSize(4, 2))
+    sinty.NewOverviewWidgetProvider("weather.forecast", "dev.sinty.weather", tr("Weather"), "weather-few-clouds-symbolic", sizes,
+        fn(instance String, size sinty.WidgetSize, $config Option<sinty.Variant>) sit.WidgetRef {
+            discard instance
+            newForecastInstance(size, chosenPlace(config))
+        },
+        configureInstance,
+        fn(instance String) bool {
+            discard instance
+            startSnapshot()
+            savedPlaces().Len() > 1
+        })
+}
+
+fn chosenPlace(config Option<sinty.Variant>) String {
+    const value = config else { return "" }
+    if !value.Is("s") return ""
+    value.Text()
+}
+
+fn newChoice(id String, label String) sinty.SelectionItem {
+    sinty.SelectionItem { Id = text.Copy(id) Label = text.Copy(label) Subtitle = "" Icon = .None }
+}
+
+fn configureInstance(instance String) void {
+    startSnapshot()
+    const place = chosenPlace(sinty.OverviewWidgetRegistryDefault().GetInstanceConfig(instance))
+    const dialog = sinty.NewShellDialog(sit.ApplicationGetDefault())
+    dialog.Window.SetDefaultSize(380, -1)
+    const box = sit.NewBox(.Vertical, 16)
+    box.SetMarginTop(24)
+    box.SetMarginBottom(24)
+    box.SetMarginStart(24)
+    box.SetMarginEnd(24)
+
+    var options = col.NewVec<sinty.SelectionItem>()
+    options.Push(newChoice("", tr("Same as Weather")))
+    savedPlaces().Each(fn(index i32, found savedPlace) void capture(&options) {
+        discard index
+        options.Push(newChoice(found.id, found.name))
+    })
+    const group = sinty.NewPreferencesGroup(tr("Weather"))
+    const row = sinty.NewDetailedSelectionRow(tr("Place"), options, place)
+    group.AddRow(row)
+    box.Append(group)
+
+    const buttons = sit.NewBox(.Horizontal, 8)
+    buttons.SetHalign(.End)
+    const cancel = sit.NewButtonWithLabel(tr("Cancel"))
+    discard cancel.OnClicked(fn() void capture(dialog) { dialog.CloseDialog() })
+    buttons.Append(cancel)
+    const save = sit.NewButtonWithLabel(tr("Save"))
+    save.AddCssClass("suggested-action")
+    const saved = text.Copy(instance)
+    discard save.OnClicked(fn() void capture(dialog, row, $saved) {
+        const chosen = row.CurrentValue()
+        const value Option<sinty.Variant> = if chosen != "" { .Some(sinty.VariantText(chosen)) } else { .None }
+        discard sinty.OverviewWidgetRegistryDefault().SaveInstanceConfig(saved, value)
+        dialog.CloseDialog()
+    })
+    buttons.Append(save)
+    box.Append(buttons)
+    dialog.ContentBox().Append(box)
+    dialog.Window.Present()
+}
+
+/// The widgets of one card.
+struct forecastCard {
+    box sit.Box
+    content sit.Box
+    size sinty.WidgetSize
+}
+
+@threadlocal
+var cardPlaces col.Map<String> = col.NewMap<String>()
+
+fn newForecastInstance(size sinty.WidgetSize, place String) sit.WidgetRef {
+    startSnapshot()
+    const box = sit.NewBox(.Vertical, 0)
+    box.AddCssClass("overview-widget-card")
+    box.AddCssClass("overview-weather")
+    box.SetHexpand(true)
+    box.SetVexpand(true)
+    box.SetOverflow(.Hidden)
+    const content = sit.NewBox(.Vertical, 0)
+    content.SetHexpand(true)
+    content.SetVexpand(true)
+    box.Append(content)
+
+    const card = forecastCard { box = box content = content size = size }
+    const key = sinty.WidgetKey(box)
+    cardPlaces.Edit(fn(&all col.Map<String>) void capture(key, place) { all.Set(key, text.Copy(place)) })
+    const click = sit.NewGestureClick()
+    discard click.OnReleased(fn(presses i32, x f64, y f64) void capture(card) {
+        discard presses
+        discard x
+        discard y
+        card.open()
+    })
+    box.AddController(click)
+    box.SetCursor(sit.NewCursorFromName("pointer"))
+    const handler = snapshotChanged().Connect(fn() void capture(card) { card.rebuild() })
+    discard box.OnDestroy(fn() void capture($key, handler) {
+        snapshotChanged().Disconnect(handler)
+        cardPlaces.Edit(fn(&all col.Map<String>) void capture(key) { discard all.Remove(key) })
+    })
+    card.rebuild()
+    refreshIfStale()
+    box.AsWidget()
+}
+
+fn cardLabel(value String, css String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.SetEllipsize(.End)
+    if css != "" { label.AddCssClass(css) }
+    label
+}
+
+fn cardIcon(name String, pixels i32) sit.Image {
+    const image = sit.NewImageFromIconName(name)
+    image.SetPixelSize(pixels)
+    image
+}
+
+fn startLabel(value String, css String) sit.Label {
+    const label = cardLabel(value, css)
+    label.SetXalign(0.0)
+    label
+}
+
+fn currentRow(place savedPlace, pixels i32) sit.Box {
+    const row = sit.NewBox(.Horizontal, 12)
+    row.Append(cardIcon(place.icon, pixels))
+    const words = sit.NewBox(.Vertical, 0)
+    words.SetValign(.Center)
+    words.SetHexpand(true)
+    const name = startLabel(place.name, "caption-heading")
+    name.AddCssClass("dim-label")
+    words.Append(name)
+    words.Append(startLabel(place.temperature, "title-1"))
+    words.Append(startLabel(place.condition, ""))
+    if place.ranged {
+        const range = startLabel(i18n.Fill2(tr("H %s  L %s"), place.high, place.low), "caption")
+        range.AddCssClass("dim-label")
+        words.Append(range)
+    }
+    row.Append(words)
+    row
+}
+
+fn evenRow() sit.Box {
+    const row = sit.NewBox(.Horizontal, 0)
+    row.SetHomogeneous(true)
+    row.SetVexpand(true)
+    row
+}
+
+fn momentCell(title sit.Label, icon String, value sit.Label) sit.Box {
+    const cell = sit.NewBox(.Vertical, 2)
+    cell.SetValign(.Center)
+    cell.Append(title)
+    cell.Append(cardIcon(icon, 32))
+    cell.Append(value)
+    cell
+}
+
+fn startOfToday() i64 {
+    const now = gio.NewDateTimeNowLocal() else { return 0 }
+    const start = gio.NewDateTimeLocal(now.GetYear(), now.GetMonth(), now.GetDayOfMonth(), 0, 0, 0.0) else { return 0 }
+    start.ToUnix()
+}
+
+fn hoursRow(place savedPlace) Option<sit.Box> {
+    const now = nowSeconds()
+    const row = evenRow()
+    var count = 0
+    var index = 0
+    while index < place.hours.Len() && count < 8 {
+        const hour = col.At(place.hours, index)
+        index += 1
+        if hour.time + 3600 <= now continue
+        const title = cardLabel(if count == 0 { tr("Now") } else { text.Copy(hour.label) }, "caption")
+        title.AddCssClass("dim-label")
+        row.Append(momentCell(title, hour.icon, cardLabel(hour.temperature, "")))
+        count += 1
+    }
+    if count == 0 return .None
+    .Some(row)
+}
+
+fn daysRow(place savedPlace) Option<sit.Box> {
+    const first = startOfToday() - 43200
+    const row = evenRow()
+    var count = 0
+    var index = 0
+    while index < place.days.Len() && count < 5 {
+        const day = col.At(place.days, index)
+        index += 1
+        if day.time < first continue
+        const title = cardLabel(if count == 0 { tr("Today") } else { text.Copy(day.label) }, "caption-heading")
+        row.Append(momentCell(title, day.icon, cardLabel(day.high + "  " + day.low, "caption")))
+        count += 1
+    }
+    if count == 0 return .None
+    .Some(row)
+}
+
+methods forecastCard {
+    fn placeId(self) String {
+        const key = sinty.WidgetKey(self.box)
+        cardPlaces.With(fn(all col.Map<String>) String capture(key) { col.TextAt(all, key) })
+    }
+
+    fn open(self) void {
+        match findPlace(self.placeId()) {
+            Some(place): sinty.ActivateAppAction("dev.sinty.weather", "show-place", .Some(sinty.VariantText(place.id)), true)
+            None: sinty.ActivateAppAction("dev.sinty.weather", "add-place", .None, true)
+        }
+        const box = self.box
+        discard sit.AddTimeout(sit.PriorityDefault(), 600, fn() bool capture(box) {
+            if box.IsAlive() && box.GetMapped() { sinty.OverviewWidgetRegistryDefault().CloseOverview() }
+            false
+        })
+    }
+
+    fn rebuild(self) void {
+        if !self.box.IsAlive() return
+        sinty.ClearBox(self.content)
+        const place = findPlace(self.placeId()) else {
+            self.buildEmpty(tr("Add a place in Weather"))
+            self.box.SetTooltipText("")
+            return
+        }
+        if !place.known {
+            self.buildEmpty(tr("Loading forecast"))
+            self.box.SetTooltipText(place.name)
+            return
+        }
+        self.box.SetTooltipText(place.name + ", " + place.temperature + " " + place.condition)
+        if self.size.W == 1 {
+            self.buildSmall(place)
+            return
+        }
+        if self.size.H == 1 {
+            self.buildWide(place)
+            return
+        }
+        self.buildLarge(place)
+    }
+
+    fn buildEmpty(self, message String) void {
+        const box = sit.NewBox(.Vertical, 6)
+        box.SetValign(.Center)
+        box.SetVexpand(true)
+        box.SetMarginStart(12)
+        box.SetMarginEnd(12)
+        box.Append(cardIcon("dev.sinty.weather", if self.size.W > 1 { 48 } else { 40 }))
+        const label = cardLabel(message, "caption")
+        label.SetWrap(true)
+        label.SetJustify(.Center)
+        label.SetEllipsize(.None)
+        box.Append(label)
+        self.content.Append(box)
+    }
+
+    fn buildSmall(self, place savedPlace) void {
+        const box = sit.NewBox(.Vertical, 2)
+        box.SetValign(.Center)
+        box.SetVexpand(true)
+        box.SetMarginStart(8)
+        box.SetMarginEnd(8)
+        box.Append(cardIcon(place.icon, 44))
+        box.Append(cardLabel(place.temperature, "title-2"))
+        const name = cardLabel(place.name, "caption")
+        name.AddCssClass("dim-label")
+        box.Append(name)
+        self.content.Append(box)
+    }
+
+    fn buildWide(self, place savedPlace) void {
+        const row = currentRow(place, 64)
+        row.SetValign(.Center)
+        row.SetVexpand(true)
+        row.SetMarginStart(14)
+        row.SetMarginEnd(14)
+        self.content.Append(row)
+    }
+
+    fn buildLarge(self, place savedPlace) void {
+        const box = sit.NewBox(.Vertical, 10)
+        box.SetMarginTop(12)
+        box.SetMarginBottom(12)
+        box.SetMarginStart(16)
+        box.SetMarginEnd(16)
+        box.SetVexpand(true)
+        box.Append(currentRow(place, 64))
+        match hoursRow(place) {
+            Some(hours): box.Append(hours)
+            None: {}
+        }
+        match daysRow(place) {
+            Some(days): {
+                box.Append(sit.NewSeparator(.Horizontal))
+                box.Append(days)
+            }
+            None: {}
+        }
+        self.content.Append(box)
+    }
+}

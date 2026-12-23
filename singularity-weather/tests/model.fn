@@ -5,6 +5,8 @@ import sinty.i18n as i18n
 import std.text
 import reals
 
+fn expect(held bool, what String) void { if !held { fail(what) } }
+
 fn sampleAnswer() String {
     "{\"latitude\":45.46,\"longitude\":9.18,\"utc_offset_seconds\":7200,\"timezone\":\"Europe/Rome\"," +
     "\"current\":{\"time\":\"2026-09-26T14:15\",\"temperature_2m\":21.4,\"apparent_temperature\":20.1,\"relative_humidity_2m\":55,\"is_day\":1,\"weather_code\":2,\"wind_speed_10m\":12.3,\"wind_direction_10m\":225,\"wind_gusts_10m\":25.0,\"pressure_msl\":1014.2,\"precipitation\":0.0}," +
@@ -15,73 +17,73 @@ fn sampleAnswer() String {
 fn near(left f64, right f64) bool { reals.Abs(left - right) < 0.000001 }
 
 test "/weather/parse" {
-    const found = parseForecast(sampleAnswer()) else { panic("the sample is not read") }
-    assert(found.timezone == "Europe/Rome")
-    assert(found.now.GetHour() == 14 && found.now.GetUtcOffset() == 7200000000)
-    assert(found.temperature == 21.4 && found.humidity == 55 && found.code == 2 && found.day)
-    assert(found.hours.Len() == 3)
-    assert(col.At(found.hours, 0).time.GetHour() == 14)
-    assert(col.At(found.hours, 1).chance == 40)
-    assert(col.At(found.hours, 2).chance == 0)
-    assert(found.visibility == 20000.0 && found.uv == 3.5)
-    assert(found.days.Len() == 2)
+    const found = parseForecast(sampleAnswer()) else { fail("the sample is not read") }
+    expect(found.timezone == "Europe/Rome", "found.timezone == 'Europe/Rome'")
+    expect(found.now.GetHour() == 14 && found.now.GetUtcOffset() == 7200000000, "found.now.GetHour() == 14 && found.now.GetUtcOffset() == 7200000000")
+    expect(found.temperature == 21.4 && found.humidity == 55 && found.code == 2 && found.day, "found.temperature == 21.4 && found.humidity == 55 && found.code == 2 && found.day")
+    expect(found.hours.Len() == 3, "found.hours.Len() == 3")
+    expect(col.At(found.hours, 0).time.GetHour() == 14, "col.At(found.hours, 0).time.GetHour() == 14")
+    expect(col.At(found.hours, 1).chance == 40, "col.At(found.hours, 1).chance == 40")
+    expect(col.At(found.hours, 2).chance == 0, "col.At(found.hours, 2).chance == 0")
+    expect(found.visibility == 20000.0 && found.uv == 3.5, "found.visibility == 20000.0 && found.uv == 3.5")
+    expect(found.days.Len() == 2, "found.days.Len() == 2")
     const first = col.At(found.days, 0)
-    const rise = first.sunrise else { panic("no sunrise") }
-    const fall = first.sunset else { panic("no sunset") }
-    assert(rise.GetHour() == 7 && fall.GetMinute() == 8)
-    assert(col.At(found.days, 1).high == 25.5)
+    const rise = first.sunrise else { fail("no sunrise") }
+    const fall = first.sunset else { fail("no sunset") }
+    expect(rise.GetHour() == 7 && fall.GetMinute() == 8, "rise.GetHour() == 7 && fall.GetMinute() == 8")
+    expect(col.At(found.days, 1).high == 25.5, "col.At(found.days, 1).high == 25.5")
     const progress = sunProgress(found.now, .Some(rise.Clone()), .Some(fall.Clone()))
-    assert(progress > 0.55 && progress < 0.62)
-    const before = rise.Add(-300000000) else { panic("no time before sunrise") }
-    const after = fall.Add(300000000) else { panic("no time after sunset") }
-    assert(sunProgress(before, .Some(rise.Clone()), .Some(fall.Clone())) < 0.0)
-    assert(sunProgress(after, .Some(rise.Clone()), .Some(fall.Clone())) > 1.0)
+    expect(progress > 0.55 && progress < 0.62, "progress > 0.55 && progress < 0.62")
+    const before = rise.Add(-300000000) else { fail("no time before sunrise") }
+    const after = fall.Add(300000000) else { fail("no time after sunset") }
+    expect(sunProgress(before, .Some(rise.Clone()), .Some(fall.Clone())) < 0.0, "sunProgress(before, .Some(rise.Clone()), .Some(fall.Clone())) < 0.0")
+    expect(sunProgress(after, .Some(rise.Clone()), .Some(fall.Clone())) > 1.0, "sunProgress(after, .Some(rise.Clone()), .Some(fall.Clone())) > 1.0")
 }
 
 test "/weather/errors" {
     match parseForecast("{\"error\":true,\"reason\":\"Latitude must be in range\"}") {
-        Ok(found): panic("an error was read as " + found.timezone)
-        Err(problem): assert(text.Contains(problem, "Latitude"))
+        Ok(found): fail("an error was read as " + found.timezone)
+        Err(problem): expect(text.Contains(problem, "Latitude"), "text.Contains(problem, 'Latitude')")
     }
 }
 
 test "/weather/coordinates" {
-    const first = placeFromCoordinates("45.4642, 9.19") else { panic("no place") }
-    assert(near(first.latitude, 45.4642) && near(first.longitude, 9.19))
-    const second = placeFromCoordinates("-33,87; 151,21") else { panic("no place with decimal commas") }
-    assert(second.latitude < -33.8 && second.longitude > 151.2)
-    assert(placeFromCoordinates("Milano").IsNone())
-    assert(placeFromCoordinates("95, 10").IsNone())
-    assert(placeFromCoordinates("45, 190").IsNone())
-    assert(newPlace("A", "", "", -12.5, -45.25).coordinates() == "12.50°S, 45.25°W")
+    const first = placeFromCoordinates("45.4642, 9.19") else { fail("no place") }
+    expect(near(first.latitude, 45.4642) && near(first.longitude, 9.19), "near(first.latitude, 45.4642) && near(first.longitude, 9.19)")
+    const second = placeFromCoordinates("-33,87; 151,21") else { fail("no place with decimal commas") }
+    expect(second.latitude < -33.8 && second.longitude > 151.2, "second.latitude < -33.8 && second.longitude > 151.2")
+    expect(placeFromCoordinates("Milano").IsNone(), "placeFromCoordinates('Milano').IsNone()")
+    expect(placeFromCoordinates("95, 10").IsNone(), "placeFromCoordinates('95, 10').IsNone()")
+    expect(placeFromCoordinates("45, 190").IsNone(), "placeFromCoordinates('45, 190').IsNone()")
+    expect(newPlace("A", "", "", -12.5, -45.25).coordinates() == "12.50°S, 45.25°W", "newPlace('A', '', '', -12.5, -45.25).coordinates() == '12.50°S, 45.25°W'")
 }
 
 test "/weather/places" {
     const list = parsePlaces("{\"results\":[{\"name\":\"Milan\",\"latitude\":39.2,\"longitude\":-89.5,\"country\":\"United States\",\"population\":1800},{\"name\":\"Milano\",\"latitude\":45.46,\"longitude\":9.19,\"country\":\"Italia\",\"admin1\":\"Lombardia\",\"population\":1371498},{\"latitude\":1}]}") else {
-        panic("the places are not read")
+        fail("the places are not read")
     }
-    assert(list.Len() == 2)
-    assert(col.At(rankPlaces(list, "milano"), 0).subtitle() == "Lombardia, Italia")
-    assert(col.At(rankPlaces(list, "Milan"), 0).subtitle() == "United States")
+    expect(list.Len() == 2, "list.Len() == 2")
+    expect(col.At(rankPlaces(list, "milano"), 0).subtitle() == "Lombardia, Italia", "col.At(rankPlaces(list, 'milano'), 0).subtitle() == 'Lombardia, Italia'")
+    expect(col.At(rankPlaces(list, "Milan"), 0).subtitle() == "United States", "col.At(rankPlaces(list, 'Milan'), 0).subtitle() == 'United States'")
     var accents = col.NewVec<place>()
     var big = newPlace("Zurichberg", "", "Schweiz", 47.38, 8.56)
     big.population = 900000
     accents.Push(big)
     accents.Push(newPlace("Zürich", "", "Schweiz", 47.37, 8.54))
-    assert(col.At(rankPlaces(accents, "zurich"), 0).name == "Zürich")
-    const none = parsePlaces("{\"generationtime_ms\":0.5}") else { panic("an answer without places is not read") }
-    assert(none.Len() == 0)
+    expect(col.At(rankPlaces(accents, "zurich"), 0).name == "Zürich", "col.At(rankPlaces(accents, 'zurich'), 0).name == 'Zürich'")
+    const none = parsePlaces("{\"generationtime_ms\":0.5}") else { fail("an answer without places is not read") }
+    expect(none.Len() == 0, "none.Len() == 0")
 }
 
 test "/weather/conditions" {
     for code in [0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99] {
         const shown = describeCondition(code, true)
-        assert(text.StartsWith(shown.icon, "weather-") && shown.label != "Unknown")
+        expect(text.StartsWith(shown.icon, "weather-") && shown.label != "Unknown", "text.StartsWith(shown.icon, 'weather-') && shown.label != 'Unknown'")
     }
-    assert(describeCondition(0, false).icon == "weather-clear-night")
-    assert(compassName(0.0) == "N" && compassName(225.0) == "SW" && compassName(359.0) == "N" && compassName(-90.0) == "W")
-    assert(uvLevel(2.0) == "Low" && uvLevel(11.0) == "Extreme")
-    assert(durationText(42960.0) == "11h 56m")
+    expect(describeCondition(0, false).icon == "weather-clear-night", "describeCondition(0, false).icon == 'weather-clear-night'")
+    expect(compassName(0.0) == "N" && compassName(225.0) == "SW" && compassName(359.0) == "N" && compassName(-90.0) == "W", "compassName(0.0) == 'N' && compassName(225.0) == 'SW' && compassName(359.0) == 'N' && compassName(-90.0) == 'W'")
+    expect(uvLevel(2.0) == "Low" && uvLevel(11.0) == "Extreme", "uvLevel(2.0) == 'Low' && uvLevel(11.0) == 'Extreme'")
+    expect(durationText(42960.0) == "11h 56m", "durationText(42960.0) == '11h 56m'")
 }
 
 test "/weather/url" {
@@ -89,9 +91,9 @@ test "/weather/url" {
     for name in ["it_IT.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8"] {
         if !comma && i18n.SetLocaleCategory(.Numeric, name).IsSome() && i18n.FormatFixed(1.5, 1) == "1,5" { comma = true }
     }
-    assert(newPlace("A", "", "", 45.46427, 9.18951).id == "45.4643,9.1895")
+    expect(newPlace("A", "", "", 45.46427, 9.18951).id == "45.4643,9.1895", "newPlace('A', '', '', 45.46427, 9.18951).id == '45.4643,9.1895'")
     const url = forecastUrl(newPlace("x", "", "", 45.5, -9.25), .Imperial)
-    assert(text.Contains(url, "latitude=45.5000&longitude=-9.2500"))
-    assert(text.Contains(url, "temperature_unit=fahrenheit"))
+    expect(text.Contains(url, "latitude=45.5000&longitude=-9.2500"), "text.Contains(url, 'latitude=45.5000&longitude=-9.2500')")
+    expect(text.Contains(url, "temperature_unit=fahrenheit"), "text.Contains(url, 'temperature_unit=fahrenheit')")
     discard i18n.SetLocaleCategory(.Numeric, "C")
 }

@@ -1,0 +1,228 @@
+package weatherwidget
+
+import sinty
+import sinty.cells as cells
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sit
+import sit.gio as gio
+import std.json as tree
+import std.text
+import texts
+
+fn tr(message String) String { i18n.TrIn("singularity-weather", message) }
+
+fn snapshotPath() String { gio.BuildFilename3(gio.XdgUserCacheDir(), "singularity-weather", "snapshot.json") }
+
+fn nowSeconds() i64 { gio.GetRealTime() / 1000000 }
+
+/// An hour or a day of a saved forecast.
+struct moment implements col.Cloner<moment> {
+    time i64
+    label String
+    icon String
+    temperature String
+    high String
+    low String
+
+    fn Clone(self) moment {
+        moment {
+            time = self.time label = text.Copy(self.label) icon = text.Copy(self.icon) temperature = text.Copy(self.temperature)
+            high = text.Copy(self.high) low = text.Copy(self.low)
+        }
+    }
+}
+
+/// A place of the snapshot that Weather writes, with its forecast when there is one.
+struct savedPlace implements col.Cloner<savedPlace> {
+    id String
+    name String
+    fetched i64
+    known bool
+    icon String
+    temperature String
+    condition String
+    ranged bool
+    high String
+    low String
+    hours col.Vec<moment>
+    days col.Vec<moment>
+
+    fn Clone(self) savedPlace {
+        savedPlace {
+            id = text.Copy(self.id) name = text.Copy(self.name) fetched = self.fetched known = self.known icon = text.Copy(self.icon)
+            temperature = text.Copy(self.temperature) condition = text.Copy(self.condition) ranged = self.ranged
+            high = text.Copy(self.high) low = text.Copy(self.low) hours = col.CloneVec(self.hours) days = col.CloneVec(self.days)
+        }
+    }
+}
+
+struct snapshotState {
+    started bool
+    loaded bool
+    selected String
+    places col.Vec<savedPlace>
+    watch Option<sinty.FileWatch>
+    lastRequest i64
+    changed cells.Signal0
+}
+
+@threadlocal
+var snapshot snapshotState = snapshotState {
+    started = false loaded = false selected = "" places = col.NewVec<savedPlace>() watch = .None lastRequest = 0 changed = cells.NewSignal0()
+}
+
+fn snapshotChanged() cells.Signal0 { snapshot.With(fn(held snapshotState) cells.Signal0 { held.changed.Clone() }) }
+
+fn snapshotLoaded() bool { snapshot.With(fn(held snapshotState) bool { held.loaded }) }
+
+/// The places of the snapshot, in the order of Weather.
+fn savedPlaces() col.Vec<savedPlace> { snapshot.With(fn(held snapshotState) col.Vec<savedPlace> { col.CloneVec(held.places) }) }
+
+/// Finds a place; an empty id asks for the one open in Weather, or for the first.
+fn findPlace(id String) Option<savedPlace> {
+    const places = savedPlaces()
+    if places.Len() == 0 return .None
+    const wanted = if id != "" { text.Copy(id) } else { snapshot.With(fn(held snapshotState) String { text.Copy(held.selected) }) }
+    var index = 0
+    while index < places.Len() {
+        const found = col.At(places, index)
+        if text.Equal(found.id, wanted) return .Some(found)
+        index += 1
+    }
+    if id != "" return .None
+    .Some(col.At(places, 0))
+}
+
+fn readMoment($node tree.Value) Option<moment> {
+    match node {
+        Object(fields): {
+            var object = $fields
+            .Some(moment {
+                time = json.TakeInt(&object, "t", 0) label = json.TakeText(&object, "label", "") icon = json.TakeText(&object, "icon", "")
+                temperature = json.TakeText(&object, "temperature", "") high = json.TakeText(&object, "high", "") low = json.TakeText(&object, "low", "")
+            })
+        }
+        _: .None
+    }
+}
+
+fn readMoments(&object tree.Object, key String) col.Vec<moment> {
+    var list = col.NewVec<moment>()
+    const found = json.TakeArray(&object, key) else { return list }
+    var items = $found
+    while true {
+        const node = items.PopFront() else { break }
+        match readMoment($node) {
+            Some(found): list.Push($found)
+            None: {}
+        }
+    }
+    list
+}
+
+fn readPlace($node tree.Value) Option<savedPlace> {
+    match node {
+        Object(fields): {
+            var object = $fields
+            const known = object.Has("temperature")
+            const ranged = object.Has("high")
+            .Some(savedPlace {
+                id = json.TakeText(&object, "id", "") name = json.TakeText(&object, "name", "") fetched = json.TakeInt(&object, "fetched_at", 0)
+                known = known icon = json.TakeText(&object, "icon", "weather-few-clouds") temperature = json.TakeText(&object, "temperature", "")
+                condition = json.TakeText(&object, "condition", "") ranged = ranged high = json.TakeText(&object, "high", "")
+                low = json.TakeText(&object, "low", "") hours = readMoments(&object, "hours") days = readMoments(&object, "days")
+            })
+        }
+        _: .None
+    }
+}
+
+fn keepSnapshot(loaded bool, selected String, $places col.Vec<savedPlace>) void {
+    snapshot.Edit(fn(&held snapshotState) void capture(loaded, selected, $places) {
+        held.loaded = loaded
+        held.selected = text.Copy(selected)
+        held.places = places
+    })
+}
+
+fn loadSnapshot() void {
+    keepSnapshot(false, "", col.NewVec<savedPlace>())
+    const content = sinty.TryReadTextFile(snapshotPath()) else { return }
+    const root = tree.Parse(content) else { return }
+    match root {
+        Object(fields): {
+            var object = $fields
+            var places = col.NewVec<savedPlace>()
+            match json.TakeArray(&object, "places") {
+                Some(list): {
+                    var items = $list
+                    while true {
+                        const node = items.PopFront() else { break }
+                        match readPlace($node) {
+                            Some(found): places.Push($found)
+                            None: {}
+                        }
+                    }
+                }
+                None: {}
+            }
+            keepSnapshot(true, json.TakeText(&object, "selected", ""), $places)
+        }
+        _: {}
+    }
+}
+
+/// Reads the snapshot and follows it, the first time a card asks for it.
+fn startSnapshot() void {
+    const started = snapshot.Edit(fn(&held snapshotState) bool {
+        const before = held.started
+        held.started = true
+        before
+    })
+    if started return
+    discard gio.MkdirWithParents(gio.PathDirname(snapshotPath()), 448)
+    const watch = sinty.WatchPath(snapshotPath(), false, fn(name String, other String, event sinty.FileEvent) void {
+        discard name
+        discard other
+        if !matters(event) return
+        loadSnapshot()
+        snapshotChanged().Emit()
+    })
+    if watch.IsNone() { sit.Warning("", "Weather widget: the snapshot cannot be followed") }
+    snapshot.Edit(fn(&held snapshotState) void capture(watch) { held.watch = watch })
+    loadSnapshot()
+    discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 600, fn() bool {
+        refreshIfStale()
+        true
+    })
+}
+
+fn matters(event sinty.FileEvent) bool {
+    match event {
+        ChangesDone: true
+        Created: true
+        Deleted: true
+        Renamed: true
+        MovedIn: true
+        _: false
+    }
+}
+
+/// Asks Weather for a new snapshot when the saved one is older than half an hour.
+fn refreshIfStale() void {
+    const now = nowSeconds()
+    const places = savedPlaces()
+    var stale = !snapshotLoaded()
+    var index = 0
+    while index < places.Len() {
+        const found = col.At(places, index)
+        if now - found.fetched > 1800 { stale = true }
+        index += 1
+    }
+    const last = snapshot.With(fn(held snapshotState) i64 { held.lastRequest })
+    if !stale || now - last < 900 return
+    snapshot.Edit(fn(&held snapshotState) void capture(now) { held.lastRequest = now })
+    sinty.ActivateAppAction("dev.sinty.weather", "refresh-snapshot", .None, true)
+}
