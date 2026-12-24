@@ -43,25 +43,31 @@ fn withdrawForecast() void { forecastExport.Edit(fn(&held Option<own sinty.Expor
 fn answerForecast(call sinty.Invocation, location String, time i64) void {
     weatherHost().Hold()
     const reply = call.DeferReply()
+    const refuse = call.DeferFailure()
     const wanted = text.Copy(location)
-    searchPlaces(location, fn($result Result<col.Vec<place>, String>) void capture($reply, $wanted, time) {
+    searchPlaces(location, fn($result Result<col.Vec<place>, String>) void capture($reply, $refuse, $wanted, time) {
         const found = result else problem {
-            reply(.Err(problem))
+            refuse("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code0", problem)
             weatherHost().Release()
             return
         }
         if found.Len() == 0 {
-            reply(.Err("No place matches " + wanted))
+            refuse("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code1", "No place matches " + wanted)
             weatherHost().Release()
             return
         }
         const where = col.At(found, 0)
         const name = text.Copy(where.name)
         const scale = unitsOf(weatherSettings().GetString("units"))
-        fetchForecast(where, scale, fn($result Result<forecast, String>) void capture($reply, $name, time) {
+        fetchForecast(where, scale, fn($result Result<forecast, String>) void capture($reply, $refuse, $name, time) {
             match result {
-                Ok(weather): reply(forecastAt(weather, name, time))
-                Err(problem): reply(.Err($problem))
+                Ok(weather): {
+                    match forecastAt(weather, name, time) {
+                        Ok(answer): reply(.Ok($answer))
+                        Err(problem): refuse("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code1", problem)
+                    }
+                }
+                Err(problem): refuse("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code0", problem)
             }
             weatherHost().Release()
         })
