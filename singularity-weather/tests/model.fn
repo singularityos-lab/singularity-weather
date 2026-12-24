@@ -28,8 +28,8 @@ test "/weather/parse" {
     verify(found.visibility == 20000.0 && found.uv == 3.5, "found.visibility == 20000.0 && found.uv == 3.5")
     verify(found.days.Len() == 2, "found.days.Len() == 2")
     const first = col.At(found.days, 0)
-    const rise = first.sunrise else { fail("no sunrise") }
-    const fall = first.sunset else { fail("no sunset") }
+    const rise = copyMoment(first.sunrise) else { fail("no sunrise") }
+    const fall = copyMoment(first.sunset) else { fail("no sunset") }
     verify(rise.GetHour() == 7 && fall.GetMinute() == 8, "rise.GetHour() == 7 && fall.GetMinute() == 8")
     verify(col.At(found.days, 1).high == 25.5, "col.At(found.days, 1).high == 25.5")
     const progress = sunProgress(found.now, .Some(rise.Clone()), .Some(fall.Clone()))
@@ -68,7 +68,7 @@ test "/weather/places" {
     var accents = col.NewVec<place>()
     var big = newPlace("Zurichberg", "", "Schweiz", 47.38, 8.56)
     big.population = 900000
-    accents.Push(big)
+    accents.Push($big)
     accents.Push(newPlace("Zürich", "", "Schweiz", 47.37, 8.54))
     verify(col.At(rankPlaces(accents, "zurich"), 0).name == "Zürich", "col.At(rankPlaces(accents, 'zurich'), 0).name == 'Zürich'")
     const none = parsePlaces("{\"generationtime_ms\":0.5}") else { fail("an answer without places is not read") }

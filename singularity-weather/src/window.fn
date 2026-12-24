@@ -149,6 +149,7 @@ fn clearBox(box sit.Box) void {
     while true {
         const child = box.GetFirstChild() else { break }
         box.Remove(child)
+        sit.ReleaseWidget(child)
     }
 }
 
