@@ -3,7 +3,6 @@ package main
 import sinty
 import sinty.collections as col
 import sinty.json as json
-import sinty.system as system
 import sit
 import sit.gio as gio
 import std.fs
@@ -94,7 +93,7 @@ fn writeSnapshot(settings gio.Settings) void {
     out.EndArray()
     out.EndObject()
 
-    if !system.EnsureDirectory(cacheDirectory()) {
+    if gio.MkdirWithParents(cacheDirectory(), 448) != 0 {
         sit.Warning("", "Weather: cannot write the snapshot: " + cacheDirectory() + " cannot be created")
         return
     }

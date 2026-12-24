@@ -5,7 +5,6 @@ import sinty
 import sinty.collections as col
 import sinty.i18n as i18n
 import sinty.json as json
-import sinty.system as system
 import sit
 import sit.gio as gio
 import std.format
@@ -82,7 +81,7 @@ fn stamped(answer String) String {
 }
 
 fn keepAnswer(path String, answer String) void {
-    if !system.EnsureDirectory(cacheDirectory()) return
+    if gio.MkdirWithParents(cacheDirectory(), 448) != 0 return
     fs.WriteTextAtomic(path, answer, 16777216) else { return }
 }
 
